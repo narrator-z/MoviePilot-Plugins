@@ -41,7 +41,7 @@ MoviePilot-Plugins/
 
 | 插件 ID | 显示名 | V3 版本 | V2 版本 | 简介 |
 | --- | --- | --- | --- | --- |
-| `LunaTVSource` | LunaTV 资源订阅 | 0.5.0 | — | 接入 LunaTV/MoonTV 苹果 CMS 资源，复用 MoviePilot 原生搜索、订阅、目录、整理与媒体库链路（V3 专用） |
+| `LunaTVSource` | LunaTV 资源订阅 | 0.5.1 | — | 接入 LunaTV/MoonTV 苹果 CMS 资源，复用 MoviePilot 原生搜索、订阅、目录、整理与媒体库链路（V3 专用） |
 | `JackettExtend` | JackettExtend | 6.0.4 | 6.0.3 | 扩展检索以支持 Jackett 站点资源 |
 | `StuckDownloadGuard` | 下载守卫 | 1.1.4 | 1.1.3 | 监控下载任务，长时间无速度则降级排至队尾重试，重试无效则切换下载源/清理 |
 | `ChineseSubFinder` | ChineseSubFinder | 6.0.3 | 6.0.2 | 整理入库时通知 ChineseSubFinder 下载字幕（修复 API 失败、增加连接测试与诊断） |

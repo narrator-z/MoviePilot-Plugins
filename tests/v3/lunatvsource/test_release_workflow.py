@@ -31,7 +31,7 @@ def test_release_matrix_uses_per_plugin_tag_and_release_flag(monkeypatch: pytest
     matrix = _load_script("gen_release_matrix.py")
     manifest = json.loads((_project_root() / "package.v3.json").read_text(encoding="utf-8"))
     assert manifest["LunaTVSource"]["release"] is True
-    assert matrix.changed_since_tag("LunaTVSource", "0.5.0", "plugins.v3/lunatvsource") is True
+    assert matrix.changed_since_tag("LunaTVSource", "0.5.1", "plugins.v3/lunatvsource") is True
     monkeypatch.setattr(matrix.subprocess, "run", lambda *_args, **_kwargs: type("R", (), {"stdout": "", "returncode": 0})())
     monkeypatch.setattr(matrix.subprocess, "check_output", lambda *_args, **_kwargs: "")
-    assert matrix.changed_since_tag("LunaTVSource", "0.5.0", "plugins.v3/lunatvsource") is False
+    assert matrix.changed_since_tag("LunaTVSource", "0.5.1", "plugins.v3/lunatvsource") is False

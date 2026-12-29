@@ -473,12 +473,25 @@ class DownloadTask:
         }
 
 
+# 旧分支（0.4.86–0.4.92）曾把自动换源候选与看门狗时间戳直接写进任务记录；
+# 这些字段在上游任务模型里已由 source_candidates 承担，读取时静默迁移，避免升级后整库被拒载。
+_LEGACY_TASK_FIELDS = ("last_progress_at", "alt_urls", "failed_urls")
+
+
 def _download_task_from_payload(value: object) -> DownloadTask:
     """Strictly decode one persisted task while allowing older missing defaults."""
     if not isinstance(value, dict):
         raise ValueError("task record is not an object")
+    payload = dict(value)
+    legacy_alt_urls = payload.pop("alt_urls", None)
+    for legacy_field in _LEGACY_TASK_FIELDS:
+        payload.pop(legacy_field, None)
+    if "source_candidates" not in payload and isinstance(legacy_alt_urls, list):
+        payload["source_candidates"] = [
+            {"url": url} for url in legacy_alt_urls if isinstance(url, str)
+        ]
     try:
-        task = DownloadTask(**value)
+        task = DownloadTask(**payload)
     except TypeError as exc:
         raise ValueError("task record fields are invalid") from exc
 

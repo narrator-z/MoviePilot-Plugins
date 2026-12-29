@@ -3331,3 +3331,30 @@ def test_enqueue_keeps_blocking_real_completion(tmp_path: Path):
     persisted = _payload_items(data[queue.DATA_KEY])
     assert [item["task_id"] for item in persisted] == ["downloaded"]
     assert persisted[0]["state"] == "completed"
+
+
+def test_legacy_fork_task_payload_migrates_to_source_candidates():
+    """旧分支（0.4.86–0.4.92）落盘的任务记录必须能无损升级加载。"""
+    payload = {
+        "task_id": "legacy-task",
+        "source_key": "lunatv",
+        "media_id": "site:legacy",
+        "title": "旧任务",
+        "year": "2026",
+        "media_type": "tv",
+        "season": 1,
+        "episode": 5,
+        "url": "https://source.example/current.m3u8",
+        "root": "/media/m3u8",
+        "state": "completed",
+        "last_progress_at": 0.0,
+        "alt_urls": ["https://source.example/alt.m3u8"],
+        "failed_urls": ["https://source.example/old.m3u8"],
+    }
+
+    task = downloader_module._download_task_from_payload(payload)
+
+    assert task.task_id == "legacy-task"
+    assert task.source_candidates == [
+        {"url": "https://source.example/alt.m3u8", "source_key": "", "source_name": ""}
+    ]

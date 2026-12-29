@@ -1,7 +1,7 @@
 # LunaTVSource
 
 > **维护分支说明**：本插件基于上游 [OneBigMoon/moviepilot-v3-lunatv-source](https://github.com/OneBigMoon/moviepilot-v3-lunatv-source) **0.4.112** 重建，由 narrator-z 维护。
-> 在上游基础上保留一项定制：把 CMS 片名中的 `【...】/[…]` 改写为 `(...)`，避免被 MoviePilot 核心 `is_anime()` 误判为动漫而落入动画库；版本跃迁至 0.5.0 以便在插件市场跨仓库同名去重中胜出。
+> 在上游基础上保留一项定制：把 CMS 片名中的 `【...】/[…]` 改写为 `(...)`，避免被 MoviePilot 核心 `is_anime()` 误判为动漫而落入动画库；版本跃迁至 0.5.1 以便在插件市场跨仓库同名去重中胜出。
 > 上游通用功能（同集自动换源、无进展看门狗、原生表单、绿联媒体库适配、V3 API 统一响应等）已全部包含。
 
 下载代理留空时使用 MoviePilot 全局代理；单独填写时覆盖全局设置。全局也未配置时直连，代理认证信息不会复制到插件配置。
