@@ -15,10 +15,13 @@ except ImportError:  # pragma: no cover - MoviePilot production runs on Linux.
 import json
 import base64
 import hashlib
+import hmac
 import inspect
 import logging
+import math
 import sys
 import asyncio
+import os
 import weakref
 from collections import deque
 from contextvars import ContextVar
@@ -27,17 +30,15 @@ import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Tuple
+from xml.sax.saxutils import escape as _xml_escape
 
-try:  # MoviePilot V3 runtime imports
+try:  # MoviePilot V3 runtime import
     from app.plugins import _PluginBase
-    from app.sdk.events import Event, eventmanager
-    from app.schemas.types import ChainEventType, EventType
 except Exception:  # pragma: no cover - standalone tests
-    Event = Any  # type: ignore[misc,assignment]
-
     class _PluginBase:  # type: ignore[no-redef]
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self._data: Dict[str, Any] = {}
@@ -52,6 +53,14 @@ except Exception:  # pragma: no cover - standalone tests
         def update_config(self, config: Dict[str, Any]) -> None:
             self._config.update(config)
 
+try:  # MoviePilot V3 event type
+    from app.sdk.events import Event
+except Exception:  # pragma: no cover - standalone tests
+    Event = Any  # type: ignore[misc,assignment]
+
+try:  # MoviePilot V3 event manager
+    from app.sdk.events import eventmanager
+except Exception:  # pragma: no cover - standalone tests
     class _EventManager:
         @staticmethod
         def register(*_: Any, **__: Any):
@@ -62,10 +71,16 @@ except Exception:  # pragma: no cover - standalone tests
 
     eventmanager = _EventManager()  # type: ignore[assignment]
 
+try:  # MoviePilot V3 standard event enum
+    from app.schemas.types import EventType
+except Exception:  # pragma: no cover - standalone tests
     class EventType:  # type: ignore[no-redef]
         SubscribeAdded = "subscribe.added"
         SubscribeModified = "subscribe.modified"
 
+try:  # MoviePilot V3 chain event enum
+    from app.schemas.types import ChainEventType
+except Exception:  # pragma: no cover - standalone tests
     class ChainEventType:  # type: ignore[no-redef]
         ResourceDownload = "resource.download"
 
@@ -74,10 +89,80 @@ try:  # Optional V3 native schemas used by download-task projection.
 except Exception:  # pragma: no cover - standalone tests
     _schemas = None
 
+
+def _response_model(data_type: Any) -> Any:
+    """Build a V3 envelope model without making standalone tests import MoviePilot."""
+    response = getattr(_schemas, "Response", None) if _schemas is not None else None
+    if response is None:
+        return None
+    try:
+        return response[data_type]
+    except (AttributeError, TypeError):  # pragma: no cover - old V3 host fallback
+        return None
+
+
+def _api_response(
+    *,
+    success: bool,
+    data: Any = None,
+    message: str = "",
+) -> Any:
+    """Return a V3 envelope in-host and a dict in standalone tests/old hosts."""
+    response = getattr(_schemas, "Response", None) if _schemas is not None else None
+    if response is not None:
+        try:
+            return response(success=success, message=message, data=data)
+        except TypeError:  # pragma: no cover - early V3 response compatibility
+            pass
+    return {"success": success, "message": message, "data": data}
+
+
+_ERROR_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_ERROR_SECRET_RE = re.compile(
+    r"(?i)\b(token|password|passwd|api[_-]?key|secret|cookie|authorization)"
+    r"\s*[:=]\s*([^\s,;]+)"
+)
+_ERROR_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9])/(?:private|Users|home|root|var|tmp|etc|opt|app)/[^\s,;]+"
+)
+
+
+def _safe_error_message(value: Any, fallback: str = "操作失败") -> str:
+    """Keep public status text useful without exposing URLs, secrets or paths."""
+    text = str(value or "").strip()
+    if not text:
+        return fallback
+
+    def redact_url(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        try:
+            parsed = urllib.parse.urlsplit(raw)
+            host = parsed.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            port = parsed.port
+            netloc = f"{host}:{port}" if port is not None else host
+            return urllib.parse.urlunsplit(
+                (parsed.scheme, netloc, parsed.path, "", "")
+            )
+        except (TypeError, ValueError):
+            return raw.split("?", 1)[0].split("#", 1)[0]
+
+    text = _ERROR_URL_RE.sub(redact_url, text)
+    text = _ERROR_SECRET_RE.sub(lambda match: f"{match.group(1)}=<redacted>", text)
+    text = _ERROR_PATH_RE.sub("<path>", text)
+    return text[:240]
+
+
 try:  # Stable V3 SDK export for plugin resource results.
     from app.sdk.media import TorrentInfo as _HostTorrentInfo
 except Exception:  # pragma: no cover - standalone tests
     _HostTorrentInfo = None
+
+try:  # Stable V3 SDK export for native recognition results.
+    from app.sdk.media import MediaInfo as _HostMediaInfo
+except Exception:  # pragma: no cover - standalone tests
+    _HostMediaInfo = None
 
 try:  # Optional V3 media identity enums.
     from app.schemas.types import MediaSource as _HostMediaSource
@@ -85,40 +170,6 @@ try:  # Optional V3 media identity enums.
 except Exception:  # pragma: no cover - standalone tests
     _HostMediaSource = None
     _HostMediaType = None
-
-_ChainMediaInfoClass: Optional[type] = None
-
-
-def _build_chain_media_info_class() -> Optional[type]:
-    """惰性构造宿主链路 MediaInfo 子类（domain 版 + CMS 详情链接保留）。
-
-    domain MediaInfo 的 ``detail_link`` 是只读 property，只识别内置数据源；
-    子类追加 ``detail_url`` 字段并覆盖该 property，使自定义 CMS 来源的
-    详情链接在 ``to_dict()`` 输出中不丢失。构造失败时返回 None，
-    由调用方回落 schema 版。
-    """
-    global _ChainMediaInfoClass
-    if _ChainMediaInfoClass is not None:
-        return _ChainMediaInfoClass
-    try:
-        from dataclasses import dataclass as _host_dataclass
-
-        from app.sdk.media import MediaInfo as _SdkMediaInfo
-
-        @_host_dataclass
-        class ChainMediaInfo(_SdkMediaInfo):
-            """宿主链路 MediaInfo：保持 to_dict 合同并保留 CMS 详情链接。"""
-
-            detail_url: Optional[str] = None
-
-            @property
-            def detail_link(self):
-                return self.detail_url or super().detail_link
-
-        _ChainMediaInfoClass = ChainMediaInfo
-    except Exception:  # pragma: no cover - standalone tests
-        _ChainMediaInfoClass = None
-    return _ChainMediaInfoClass
 
 # Keep optional host chains isolated: one unavailable compatibility import must
 # not disable native search result schemas or the remaining host bridges.
@@ -130,7 +181,12 @@ except Exception:
 try:  # pragma: no cover - exercised in a MoviePilot runtime
     from app.sdk.services import MediaServerHelper as _HostMediaServerHelper
 except Exception:
-    _HostMediaServerHelper = None
+    try:  # pragma: no cover - compatibility with early V3 runtimes
+        from app.application.mediaserver import (
+            MediaServerHelper as _HostMediaServerHelper,
+        )
+    except Exception:
+        _HostMediaServerHelper = None
 
 try:  # pragma: no cover - exercised in a MoviePilot runtime
     from app.chain.subscribe import SubscribeChain as _HostSubscribeChain
@@ -148,10 +204,8 @@ except Exception:
     _HostTransferChain = None
 
 try:
-    from apscheduler.triggers.cron import CronTrigger
     from apscheduler.triggers.interval import IntervalTrigger
 except Exception:  # pragma: no cover - standalone tests
-    CronTrigger = None  # type: ignore[assignment,misc]
     IntervalTrigger = None  # type: ignore[assignment,misc]
 
 from .ai import AiTitleNormalizer
@@ -161,12 +215,14 @@ from .cms import (
     CmsResult,
     CmsSource,
     apply_season_counts,
+    infer_tv_seasons,
     load_sources_from_url,
     probe_stream_height,
     stream_quality_label,
 )
 
 from .classification import (
+    build_media_source_declaration,
     classification_protocol_available,
     extract_classification_facts,
 )
@@ -182,7 +238,9 @@ from .downloader import (
     DownloadQueue,
     DownloadTask,
     normalize_download_concurrency,
+    normalize_source_candidates,
 )
+from .proxy import parse_proxy_url
 from .naming import (
     extension_for_url,
     media_path,
@@ -190,23 +248,23 @@ from .naming import (
     normalize_search_title,
 )
 
-# 注意：DirectoryHelper / build_media_download_path 暂无 app.sdk 稳定出口，
-# 保留宿主已登记的兼容路径（app.application.directory），失败时自动置 None 走内置兜底。
-try:  # Optional host services used for directory and TMDB association hints.
+# DirectoryHelper is still an early-V3 compatibility fallback because there is
+# no equivalent directory-settings SDK export in older MoviePilot hosts. Keep
+# it isolated so one internal import cannot disable stable media integrations.
+try:  # pragma: no cover - exercised in a MoviePilot runtime
     from app.application.directory import DirectoryHelper as _HostDirectoryHelper
-    from app.chain.media import MediaChain as _HostMediaChain
-    from app.sdk.media import MetaInfo as _HostMetaInfo
-except Exception:  # pragma: no cover - standalone tests
+except Exception:
     _HostDirectoryHelper = None
-    _HostMediaChain = None
-    _HostMetaInfo = None
 
-try:  # Isolated on purpose: a host without this helper must not disable the trio above.
-    from app.application.directory import (
-        build_media_download_path as _build_media_download_path,
-    )
-except Exception:  # pragma: no cover - standalone tests
-    _build_media_download_path = None
+try:  # pragma: no cover - exercised in a MoviePilot runtime
+    from app.chain.media import MediaChain as _HostMediaChain
+except Exception:
+    _HostMediaChain = None
+
+try:  # pragma: no cover - exercised in a MoviePilot runtime
+    from app.sdk.media import MetaInfo as _HostMetaInfo
+except Exception:
+    _HostMetaInfo = None
 
 LOGGER = logging.getLogger("LunaTVSource")
 
@@ -222,22 +280,24 @@ SOURCE_CACHE_KEY = "luna_source_config_v1"
 SOURCE_HEALTH_KEY = "luna_source_health_v1"
 SOURCE_HEALTH_META_KEY = "luna_source_health_meta_v1"
 FOLLOWUP_STATUS_KEY = "luna_followup_status_v1"
+AD_SCAN_EVENTS_KEY = "luna_hls_ad_scan_events_v1"
+AD_SCAN_EVENTS_MAX = 100
 DEFAULT_SOURCE_CHECK_MINUTES = 60
 MIN_SOURCE_CHECK_MINUTES = 15
 MAX_SOURCE_CHECK_MINUTES = 1440
+DEFAULT_POLL_MINUTES = 30
+MIN_POLL_MINUTES = 5
+MAX_POLL_MINUTES = 1440
+DEFAULT_QUEUE_MINUTES = 1
+MIN_QUEUE_MINUTES = 1
+MAX_QUEUE_MINUTES = 1440
+DEFAULT_REQUEST_TIMEOUT = 15.0
+MIN_REQUEST_TIMEOUT = 1.0
+MAX_REQUEST_TIMEOUT = 60.0
+NATIVE_MEDIA_SEARCH_TIMEOUT = 8.0
+NATIVE_MEDIA_SEARCH_WORKERS = 8
 SOURCE_HEALTH_QUERY = "1"
 SOURCE_HEALTH_WORKERS = 8
-# 下载失败自动换源：单个任务最多额外尝试多少个备选资源站。
-# 仅在 source_strategy="first" 下生效（"all" 本身就是多源并行）。
-DEFAULT_FALLBACK_MAX_SOURCES = 2
-MIN_FALLBACK_MAX_SOURCES = 0
-MAX_FALLBACK_MAX_SOURCES = 5
-# 无进展看门狗：running 任务的进度静止超过该分钟数即判定卡住，
-# 中止当前下载并走换源轮转（否则下载会永远挂在「下载中」不动）。
-# 0 表示关闭看门狗，退回「只有真正失败才换源」的旧行为。
-DEFAULT_STALL_TIMEOUT_MINUTES = 15
-MIN_STALL_TIMEOUT_MINUTES = 0
-MAX_STALL_TIMEOUT_MINUTES = 240
 DEFAULT_SOURCE_ALLOWLIST = (
     "suonizy.net,suoniapi.com,kuaichezy.com,caiji.kuaichezy.org,"
     "www.hongniuzy.com,www.hongniuzy2.com,wujinzy.net,wujinzy.me,"
@@ -515,6 +575,19 @@ def _install_download_chain_bridge(owner: "LunaTVSource") -> None:
         payload = active_owner._decode_resource_token(content)
         if payload is None:
             return original(chain, *args, **kwargs)
+        if not payload.get("classification"):
+            context_media = getattr(context, "media_info", None) or getattr(
+                context, "media", None
+            )
+            context_classification = active_owner._classification_from_context(
+                context_media,
+                getattr(context, "classification", None),
+                media_source=payload.get("host_media_source"),
+                media_id=payload.get("host_media_id"),
+            )
+            if context_classification:
+                payload["classification"] = context_classification
+                content = active_owner._resource_token(payload)
 
         requested_root = kwargs.get("save_path")
         if requested_root is None and len(args) > 7:
@@ -541,7 +614,7 @@ def _install_download_chain_bridge(owner: "LunaTVSource") -> None:
             )
         except Exception as exc:
             active_owner._logger.error("LunaTV 原生下载入队失败：%s", exc)
-            return bridge_result(None, f"LunaTV 下载入队失败：{exc}")
+            return bridge_result(None, "LunaTV 下载入队失败")
 
         if not result:
             active_owner._logger.warning("LunaTV 原生下载入队失败：未返回任务")
@@ -940,8 +1013,65 @@ def _bounded_int(value: Any, default: int, minimum: int, maximum: int) -> int:
     """Coerce persisted plugin configuration without trusting old UI values."""
     try:
         return max(minimum, min(maximum, int(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _bounded_float(
+    value: Any,
+    default: float,
+    minimum: float,
+    maximum: float,
+) -> float:
+    """Coerce a persisted duration and reject NaN/Infinity values."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(number):
+        return default
+    return max(minimum, min(maximum, number))
+
+
+def _safe_int(value: Any, default: int = 0, minimum: Optional[int] = None) -> int:
+    """Read a cached integer without allowing malformed persisted data to leak."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        number = default
+    return max(minimum, number) if minimum is not None else number
+
+
+def _safe_float(value: Any, default: float = 0.0, minimum: Optional[float] = None) -> float:
+    """Read a cached finite float without propagating NaN or Infinity."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        number = default
+    if not math.isfinite(number):
+        number = default
+    return max(minimum, number) if minimum is not None else number
+
+
+def _episode_number(
+    value: Any,
+    *,
+    default: int,
+    minimum: int,
+) -> Tuple[Optional[int], bool]:
+    """Return a safe integer episode value and whether an explicit value was invalid."""
+    if value is None or value == "":
+        return default, False
+    if isinstance(value, bool):
+        return None, True
+    if isinstance(value, float) and not value.is_integer():
+        return None, True
+    if isinstance(value, str) and not re.fullmatch(r"[+-]?\d+", value.strip()):
+        return None, True
+    try:
+        return max(minimum, int(value)), False
+    except (TypeError, ValueError, OverflowError):
+        return None, True
 
 
 def _source_keys(value: Any) -> Tuple[str, ...]:
@@ -965,8 +1095,188 @@ def _media_type_value(value: Any) -> str:
     return "movie"
 
 
+_TV_SEASON_MARKER_RE = re.compile(
+    r"(?:第\s*[0-9一二两三四五六七八九十百千万]+\s*季|"
+    r"\bS(?:EASON)?\s*\d{1,3}\b)",
+    re.IGNORECASE,
+)
+
+
+def _has_explicit_tv_season(result: CmsResult) -> bool:
+    """Return whether a CMS row contains a season marker we can trust."""
+
+    if result.media_type != "tv":
+        return False
+    if _TV_SEASON_MARKER_RE.search(str(result.title or "")):
+        return True
+    return any(
+        _TV_SEASON_MARKER_RE.search(str(episode.label or ""))
+        or (episode.season_known and int(episode.season) > 1)
+        for episode in result.episodes
+    )
+
+
+def _explicit_tv_season_numbers(results: List[CmsResult]) -> set[int]:
+    """Return explicit season numbers present in a set of matching TV rows."""
+
+    return {
+        int(episode.season)
+        for result in results
+        if _has_explicit_tv_season(result)
+        for episode in result.episodes
+        if episode.season_known and int(episode.season) > 0
+    }
+
+
+class _CompletedQueueOutputs(NamedTuple):
+    """Finished queue rows indexed by strict identity and by library episode."""
+
+    by_identity: Dict[str, str]
+    by_media_episode: Dict[str, str]
+
+
+def _clean_queue_outputs(snapshot: Any) -> Dict[str, str]:
+    if not isinstance(snapshot, dict):
+        return {}
+    return {
+        str(key): str(value).strip()
+        for key, value in snapshot.items()
+        if str(value or "").strip()
+    }
+
+
+def _completed_queue_outputs(queue: Any) -> _CompletedQueueOutputs:
+    """Snapshot queue rows that prove an already finished download.
+
+    MoviePilot moves a completed download into the media library, so the queue
+    row can outlive the artifact on disk.  One snapshot per refresh keeps the
+    lookups off the per-episode path.  Two indexes come back: the strict
+    per-source identity, and the host media episode, because a refresh may
+    resolve an episode from a different source than the one that fetched it.
+    """
+
+    outputs = _CompletedQueueOutputs({}, {})
+    for attribute, field_name in (
+        ("completed_outputs", "by_identity"),
+        ("completed_media_outputs", "by_media_episode"),
+    ):
+        getter = getattr(queue, attribute, None)
+        if not callable(getter):
+            continue
+        try:
+            snapshot = getter()
+        except Exception:  # pragma: no cover - defensive, queue API changed
+            continue
+        cleaned = _clean_queue_outputs(snapshot)
+        if cleaned:
+            getattr(outputs, field_name).update(cleaned)
+    return outputs
+
+
 def _coerce_media_identity_source(media_source: Any) -> str:
     return _enum_value(media_source) or PLUGIN_MEDIA_SOURCE
+
+
+def _source_candidate_media_key(entry: Dict[str, Any]) -> Tuple[Any, ...]:
+    """Group alternate URLs by one host media episode, never by source ID."""
+    host_source = _coerce_media_identity_source(entry.get("host_media_source"))
+    host_id = str(entry.get("host_media_id") or "").strip()
+    host_identity = (
+        f"{host_source}:{host_id}"
+        if host_source != PLUGIN_MEDIA_SOURCE and host_id
+        else ""
+    )
+    try:
+        season = int(entry.get("season") or 1)
+    except (TypeError, ValueError):
+        season = 1
+    try:
+        episode = int(entry.get("episode") or 1)
+    except (TypeError, ValueError):
+        episode = 1
+    if host_identity:
+        return (host_identity, _media_type_value(entry.get("media_type")), season, episode)
+    return (
+        "",
+        normalize_search_title(str(entry.get("title") or "")).casefold(),
+        str(entry.get("year") or "").strip(),
+        _media_type_value(entry.get("media_type")),
+        season,
+        episode,
+    )
+
+
+def _video_file_path(value: str) -> Optional[Path]:
+    """Return the path only when it points at an existing local video file."""
+    if not value:
+        return None
+    path = Path(value)
+    try:
+        if path.is_file() and path.suffix.casefold() in {
+            ".mp4",
+            ".mkv",
+            ".ts",
+            ".m2ts",
+            ".mov",
+            ".m4v",
+            ".avi",
+            ".webm",
+        }:
+            return path
+    except OSError:
+        return None
+    return None
+
+
+class _TransferHistoryUnavailable(RuntimeError):
+    """宿主整理历史操作器缺失，合集补写无法进行，不应重试。"""
+
+
+def nfo_write_complete(nfo_path: Path) -> bool:
+    """Return True when the NFO exists and already carries its closing tag.
+
+    The host scraper writes NFO files in place, so a freshly created file can
+    still be mid-write; injecting into a truncated document would be lost when
+    the scraper finishes its own write.
+    """
+    try:
+        raw = nfo_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "</movie>" in raw.casefold()
+
+
+def inject_nfo_movie_set(nfo_path: Path, name: str, tmdb_id: Optional[int]) -> bool:
+    """把 Kodi 风格的 ``<set>`` 合集节点补进电影 NFO；已有合集信息时不动。
+
+    MoviePilot 的刮削器不会写 ``<set>``，绿联等按 NFO 分组合集的媒体库因此
+    无法把同系列电影归到一起。这里只做幂等追加，交由调用方保证落盘时机。
+    """
+    try:
+        raw = nfo_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if re.search(r"<set(?:\s|/?>)", raw, re.IGNORECASE):
+        return False
+    close_index = raw.casefold().rfind("</movie>")
+    if close_index < 0:
+        return False
+    lines = [f"    <name>{_xml_escape(name)}</name>"]
+    if tmdb_id:
+        lines.append(f"    <collectionnumber>{int(tmdb_id)}</collectionnumber>")
+    block = "  <set>\n" + "\n".join(lines) + "\n  </set>\n"
+    updated = raw[:close_index] + block + raw[close_index:]
+    temp_path = nfo_path.with_name(nfo_path.name + ".lunatv.tmp")
+    try:
+        temp_path.write_text(updated, encoding="utf-8")
+        os.replace(temp_path, nfo_path)
+    except OSError:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    return True
 
 
 class LunaTVSource(_PluginBase):
@@ -975,36 +1285,56 @@ class LunaTVSource(_PluginBase):
     plugin_name = "LunaTV 资源订阅"
     plugin_desc = "接入 LunaTV/MoonTV 苹果 CMS 资源，复用 MoviePilot 原生搜索、订阅、目录、整理与媒体库链路。"
     plugin_icon = "lunatvsource.png"
-    plugin_version = "0.4.92"
+    plugin_version = "0.4.113"
     plugin_author = "narrator-z"
     author_url = "https://github.com/narrator-z"
     plugin_config_prefix = "lunatvsource_"
     plugin_order = 55
     auth_level = 1
 
-    _enabled = False
-    _config: Dict[str, Any] = {}
-    _queue: Optional[DownloadQueue] = None
-    _ai: Optional[AiTitleNormalizer] = None
-    _refresh_lock = threading.Lock()
-    _refresh_running = False
-    _media_server_sync_lock = threading.Lock()
-    _tmdb_cache_lock = threading.RLock()
-    _tmdb_cache: Dict[str, Dict[str, Any]] = {}
-    _resource_search_lock = threading.RLock()
-    _resource_search_cache: Dict[str, Tuple[float, List[Any]]] = {}
-    _source_config_origin = "未加载"
-    _source_config_error = ""
+    _enabled: bool
+    _config: Dict[str, Any]
+    _queue: Optional[DownloadQueue]
+    _ai: Optional[AiTitleNormalizer]
+    _media_server_sync_lock: threading.Lock
+    _tmdb_cache_lock: threading.RLock
+    _tmdb_cache: Dict[str, Dict[str, Any]]
+    _resource_search_lock: threading.RLock
+    _resource_search_cache: Dict[str, Tuple[float, List[Any]]]
+    _collection_enrich_lock: threading.Lock
+    _collection_enrich_running: set[str]
+    _movie_collection_cache: Dict[str, Tuple[str, Optional[int]]]
+    _source_config_origin: str
+    _source_config_error: str
 
     def __init__(self) -> None:
         super().__init__()
         self._logger = LOGGER
+        # Keep mutable runtime state on the instance so V3 virtual clones do
+        # not share caches, locks, or queue handles before initialization.
+        self._enabled = False
+        self._config = {}
+        self._queue = None
+        self._ai = None
+        self._media_server_sync_lock = threading.Lock()
+        self._tmdb_cache_lock = threading.RLock()
+        self._tmdb_cache = {}
+        self._resource_search_lock = threading.RLock()
+        self._resource_search_cache = {}
+        self._collection_enrich_lock = threading.Lock()
+        self._collection_enrich_running = set()
+        self._movie_collection_cache = {}
+        self._source_config_origin = "未加载"
+        self._source_config_error = ""
         self._queue_lock_file: Optional[Any] = None
         self._queue_lock_path: Optional[Path] = None
         self._queue_lock_error = ""
         self._download_metrics_lock = threading.Lock()
         self._download_metrics: Dict[str, Deque[Tuple[float, int]]] = {}
         self._completed_download_sizes: Dict[str, int] = {}
+        self._ad_scan_lock = threading.RLock()
+        self._ad_scan_events: Deque[Dict[str, Any]] = deque(maxlen=AD_SCAN_EVENTS_MAX)
+        self._debug_mode = False
         self._media_sync_lock = threading.Lock()
         self._media_sync_running = False
         self._media_sync_requested = False
@@ -1016,6 +1346,17 @@ class LunaTVSource(_PluginBase):
         self._media_sync_generation = 0
         self._media_sync_stop = threading.Event()
         self._media_sync_thread: Optional[threading.Thread] = None
+        # Subscription refresh state belongs to this instance.  The previous
+        # class-level flag let a stopped/reloaded instance block a new one and
+        # did not protect direct scheduler calls from overlapping API calls.
+        self._refresh_lock = threading.Lock()
+        self._refresh_running = False
+        self._refresh_thread: Optional[threading.Thread] = None
+        self._refresh_stop = threading.Event()
+        self._subscription_refresh_execution_lock = threading.Lock()
+        self._active_refresh_stop: Optional[threading.Event] = None
+        self._refresh_owner_thread: Optional[threading.Thread] = None
+        self._refresh_queue: Optional[DownloadQueue] = None
         self._followup_status_lock = threading.Lock()
         self._followup_status: Dict[str, Dict[str, Any]] = {}
         self._followup_generations = {
@@ -1053,6 +1394,144 @@ class LunaTVSource(_PluginBase):
         except (OSError, TypeError, ValueError):
             return None
 
+    def _configure_debug_logging(self) -> None:
+        """Make plugin DEBUG records visible only when the user opts in."""
+        self._logger.setLevel(logging.DEBUG if self._debug_mode else logging.NOTSET)
+
+    @staticmethod
+    def _normalize_ad_scan_event(value: Any) -> Optional[Dict[str, Any]]:
+        """Keep persisted scan records small, safe and free of source URLs."""
+        if not isinstance(value, dict):
+            return None
+        text_fields = ("task_id", "title", "source_name", "source_key", "media_type")
+        event: Dict[str, Any] = {
+            field: str(value.get(field) or "")[:200] for field in text_fields
+        }
+        event.update(
+            {
+                "timestamp": _safe_float(value.get("timestamp")),
+                "season": _safe_int(value.get("season"), 0),
+                "episode": _safe_int(value.get("episode"), 0),
+                "cue_segments": _safe_int(value.get("cue_segments"), 0, 0),
+                "splice_segments": _safe_int(value.get("splice_segments"), 0, 0),
+                "same_asset_splice_segments": _safe_int(
+                    value.get("same_asset_splice_segments"), 0, 0
+                ),
+                "regex_segments": _safe_int(value.get("regex_segments"), 0, 0),
+                "filtered_segments": _safe_int(value.get("filtered_segments"), 0, 0),
+                "cue_seconds": _safe_float(value.get("cue_seconds"), 0.0, 0.0),
+                "splice_seconds": _safe_float(value.get("splice_seconds"), 0.0, 0.0),
+                "same_asset_splice_seconds": _safe_float(
+                    value.get("same_asset_splice_seconds"), 0.0, 0.0
+                ),
+                "filtered_seconds": _safe_float(
+                    value.get("filtered_seconds"), 0.0, 0.0
+                ),
+                "unclosed_cue": _safe_int(value.get("unclosed_cue"), 0, 0),
+                "daterange_candidates": _safe_int(
+                    value.get("daterange_candidates"), 0, 0
+                ),
+                "discontinuity": _safe_int(value.get("discontinuity"), 0, 0),
+            }
+        )
+        event["status"] = "blocked" if event["filtered_segments"] else "clean"
+        event["status_label"] = "已拦截广告片段" if event["filtered_segments"] else "未发现可拦截片段"
+        return event
+
+    def _load_ad_scan_events(self) -> None:
+        raw = self.get_data(AD_SCAN_EVENTS_KEY) or []
+        if isinstance(raw, dict):
+            raw = raw.get("items") or []
+        with self._ad_scan_lock:
+            self._ad_scan_events.clear()
+            if isinstance(raw, list):
+                for item in raw[-AD_SCAN_EVENTS_MAX:]:
+                    normalized = self._normalize_ad_scan_event(item)
+                    if normalized:
+                        self._ad_scan_events.append(normalized)
+
+    def _record_ad_scan(self, task: DownloadTask, summary: Dict[str, Any]) -> None:
+        """Persist one scan result for the workbench and debug log."""
+        filtered_segments = _safe_int(summary.get("total_segments"), 0, 0)
+        filtered_seconds = sum(
+            _safe_float(summary.get(key), 0.0, 0.0)
+            for key in (
+                "cue_seconds",
+                "splice_seconds",
+                "same_asset_splice_seconds",
+            )
+        )
+        event = self._normalize_ad_scan_event(
+            {
+                "timestamp": time.time(),
+                "task_id": getattr(task, "task_id", ""),
+                "title": getattr(task, "title", ""),
+                "source_name": getattr(task, "source_name", ""),
+                "source_key": getattr(task, "source_key", ""),
+                "media_type": getattr(task, "media_type", ""),
+                "season": getattr(task, "season", 0),
+                "episode": getattr(task, "episode", 0),
+                "cue_segments": summary.get("cue_segments", 0),
+                "splice_segments": summary.get("splice_segments", 0),
+                "same_asset_splice_segments": summary.get(
+                    "same_asset_splice_segments", 0
+                ),
+                "regex_segments": summary.get("regex_segments", 0),
+                "filtered_segments": filtered_segments,
+                "cue_seconds": summary.get("cue_seconds", 0.0),
+                "splice_seconds": summary.get("splice_seconds", 0.0),
+                "same_asset_splice_seconds": summary.get(
+                    "same_asset_splice_seconds", 0.0
+                ),
+                "filtered_seconds": filtered_seconds,
+                "unclosed_cue": summary.get("unclosed_cue", 0),
+                "daterange_candidates": summary.get("daterange_candidates", 0),
+                "discontinuity": summary.get("discontinuity", 0),
+            }
+        )
+        if event is None:
+            return
+        with self._ad_scan_lock:
+            self._ad_scan_events.appendleft(event)
+            try:
+                self.save_data(AD_SCAN_EVENTS_KEY, list(self._ad_scan_events))
+            except Exception as exc:
+                self._logger.warning("保存 LunaTV HLS 广告扫描记录失败：%s", exc)
+        if self._debug_mode:
+            self._logger.debug(
+                "LunaTV HLS 调试输出: title=%s, filtered=%d segments/%.1f seconds, "
+                "cue=%d, structure=%d, same_asset=%d, regex=%d",
+                event["title"],
+                event["filtered_segments"],
+                event["filtered_seconds"],
+                event["cue_segments"],
+                event["splice_segments"],
+                event["same_asset_splice_segments"],
+                event["regex_segments"],
+            )
+
+    def _ad_scan_payload(self) -> Dict[str, Any]:
+        with self._ad_scan_lock:
+            events = [dict(item) for item in self._ad_scan_events]
+        return {
+            "debug_mode": self._debug_mode,
+            "retained_events": AD_SCAN_EVENTS_MAX,
+            "summary": {
+                "scan_count": len(events),
+                "blocked_scan_count": sum(
+                    1 for item in events if item.get("filtered_segments", 0) > 0
+                ),
+                "filtered_segments": sum(
+                    int(item.get("filtered_segments", 0) or 0) for item in events
+                ),
+                "filtered_seconds": sum(
+                    float(item.get("filtered_seconds", 0.0) or 0.0) for item in events
+                ),
+                "last_scan_at": events[0].get("timestamp", 0) if events else 0,
+            },
+            "events": events,
+        }
+
     def _acquire_queue_lock(self, data_path: Optional[Path]) -> bool:
         """Keep one download queue owner per persistent plugin data path."""
         self._queue_lock_error = ""
@@ -1062,7 +1541,7 @@ class LunaTVSource(_PluginBase):
             data_path.mkdir(parents=True, exist_ok=True)
             lock_path = data_path.resolve() / _QUEUE_LOCK_FILENAME
         except OSError as exc:
-            self._queue_lock_error = f"无法准备下载队列锁：{exc}"
+            self._queue_lock_error = _safe_error_message(exc, "无法准备下载队列锁")
             self._logger.warning("无法准备 LunaTV 下载队列锁：%s", exc)
             return False
         lock_key = str(lock_path)
@@ -1072,7 +1551,7 @@ class LunaTVSource(_PluginBase):
             try:
                 owner.stop_service()
             except Exception as exc:
-                self._queue_lock_error = f"停止同进程旧实例失败：{exc}"
+                self._queue_lock_error = _safe_error_message(exc, "停止同进程旧实例失败")
                 self._logger.warning("停止旧 LunaTV 实例失败：%s", exc)
                 return False
             if getattr(owner, "_queue_lock_file", None) is not None:
@@ -1095,8 +1574,9 @@ class LunaTVSource(_PluginBase):
         except OSError as exc:
             if lock_file is not None:
                 lock_file.close()
-            self._queue_lock_error = (
-                f"下载队列锁定失败（errno={getattr(exc, 'errno', None)}）：{exc}"
+            self._queue_lock_error = _safe_error_message(
+                f"下载队列锁定失败（errno={getattr(exc, 'errno', None)}）：{exc}",
+                "下载队列锁定失败",
             )
             self._logger.warning(
                 "LunaTV 下载队列数据目录已被其他实例占用或无法锁定：%s",
@@ -1129,7 +1609,58 @@ class LunaTVSource(_PluginBase):
                 if _QUEUE_OWNER_REGISTRY.get(str(lock_path)) is self:
                     _QUEUE_OWNER_REGISTRY.pop(str(lock_path), None)
 
+    def _cancel_subscription_refresh(self) -> None:
+        """Stop a refresh before replacing its queue or disabling the plugin."""
+        current = threading.current_thread()
+        with self._refresh_lock:
+            self._refresh_stop.set()
+            active_stop = self._active_refresh_stop
+            if active_stop is not None:
+                active_stop.set()
+            refresh_thread = self._refresh_thread
+            owner_thread = self._refresh_owner_thread
+
+        wait_thread = refresh_thread or owner_thread
+        if wait_thread is not None and wait_thread is not current:
+            wait_thread.join(timeout=_QUEUE_RELOAD_STOP_TIMEOUT_SECONDS)
+        elif owner_thread is not current:
+            # Direct scheduler calls do not have a dedicated thread reference;
+            # briefly wait for their execution lock after asking them to stop.
+            acquired = self._subscription_refresh_execution_lock.acquire(
+                timeout=_QUEUE_RELOAD_STOP_TIMEOUT_SECONDS
+            )
+            if acquired:
+                self._subscription_refresh_execution_lock.release()
+
+    def _refresh_cancelled(self, queue: Optional[DownloadQueue] = None) -> bool:
+        with self._refresh_lock:
+            active_stop = self._active_refresh_stop
+            refresh_queue = self._refresh_queue
+            global_stop = self._refresh_stop
+        return (
+            not self._enabled
+            or global_stop.is_set()
+            or (active_stop is not None and active_stop.is_set())
+            or (
+                queue is not None
+                and refresh_queue is not None
+                and self._queue is not refresh_queue
+            )
+        )
+
+    @staticmethod
+    def _cancelled_refresh_result() -> Dict[str, Any]:
+        return {
+            "subscriptions": 0,
+            "queued": 0,
+            "reconciled": 0,
+            "cancelled": True,
+        }
+
     def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
+        self._cancel_subscription_refresh()
+        with self._refresh_lock:
+            self._refresh_stop = threading.Event()
         previous_queue = self._queue
         if previous_queue is not None:
             try:
@@ -1156,10 +1687,37 @@ class LunaTVSource(_PluginBase):
             self._source_health_run_keys.clear()
             self._source_health_completed_keys.clear()
         self._config = dict(config or {})
+        self._config["config_url"] = (
+            str(self._config.get("config_url") or DEFAULT_CONFIG_URL).strip()
+            or DEFAULT_CONFIG_URL
+        )
+        self._config["download_root"] = str(
+            self._config.get("download_root") or ""
+        ).strip()
+        self._config["ffmpeg_path"] = (
+            str(self._config.get("ffmpeg_path") or "ffmpeg").strip() or "ffmpeg"
+        )
+        self._config["mediaserver_name"] = str(
+            self._config.get("mediaserver_name") or ""
+        ).strip()
+        self._config["mode"] = (
+            "strm"
+            if str(self._config.get("mode") or "download").strip().casefold() == "strm"
+            else "download"
+        )
+        self._config["source_strategy"] = (
+            "all"
+            if str(self._config.get("source_strategy") or "first").strip().casefold()
+            == "all"
+            else "first"
+        )
         loaded_followup_status = self.get_data(FOLLOWUP_STATUS_KEY) or {}
         with self._followup_status_lock:
             self._followup_status = {
-                name: dict(value)
+                name: {
+                    **dict(value),
+                    "error": _safe_error_message(value.get("error"), ""),
+                }
                 for name, value in loaded_followup_status.items()
                 if name in {"subscription_refresh", "media_server_sync"}
                 and isinstance(value, dict)
@@ -1185,50 +1743,80 @@ class LunaTVSource(_PluginBase):
             self._config["hls_ad_filter_regex"] = str(
                 self._config.get("hls_ad_filter_regex") or ""
             ).strip()
-        try:
-            source_check_minutes = int(
-                self._config.get("source_check_minutes")
-                or DEFAULT_SOURCE_CHECK_MINUTES
-            )
-        except (TypeError, ValueError):
-            source_check_minutes = DEFAULT_SOURCE_CHECK_MINUTES
-        self._config["source_check_minutes"] = max(
+        download_proxy = str(self._config.get("download_proxy") or "").strip()
+        if download_proxy:
+            try:
+                parse_proxy_url(download_proxy)
+            except ValueError as exc:
+                self._logger.warning("LunaTV 下载代理配置无效，已停用：%s", exc)
+                download_proxy = ""
+        self._config["download_proxy"] = download_proxy
+        self._config["source_check_minutes"] = _bounded_int(
+            self._config.get("source_check_minutes"),
+            DEFAULT_SOURCE_CHECK_MINUTES,
             MIN_SOURCE_CHECK_MINUTES,
-            min(MAX_SOURCE_CHECK_MINUTES, source_check_minutes),
+            MAX_SOURCE_CHECK_MINUTES,
         )
+        self._config["poll_minutes"] = _bounded_int(
+            self._config.get("poll_minutes"),
+            DEFAULT_POLL_MINUTES,
+            MIN_POLL_MINUTES,
+            MAX_POLL_MINUTES,
+        )
+        self._config["queue_minutes"] = _bounded_int(
+            self._config.get("queue_minutes"),
+            DEFAULT_QUEUE_MINUTES,
+            MIN_QUEUE_MINUTES,
+            MAX_QUEUE_MINUTES,
+        )
+        self._config["request_timeout"] = _bounded_float(
+            self._config.get("request_timeout"),
+            DEFAULT_REQUEST_TIMEOUT,
+            MIN_REQUEST_TIMEOUT,
+            MAX_REQUEST_TIMEOUT,
+        )
+        for key, default in (
+            # UGREEN groups seasons from local episode/season NFO fields.
+            # An explicitly stored false remains an opt-out for existing users.
+            ("generate_nfo", True),
+            # These three keys were exposed by pre-V3 forms. Keep them readable
+            # for old saved configs, but MoviePilot's global settings are now
+            # authoritative and the values are intentionally ignored.
+            ("use_moviepilot_dirs", True),
+            ("ai_enabled", True),
+            ("tmdb_association", True),
+            ("moviepilot_organize", True),
+            ("native_recognize", True),
+            ("debug_mode", False),
+        ):
+            self._config[key] = _bool(self._config.get(key), default)
         self._enabled = _bool(self._config.get("enabled"), False)
+        if (
+            self._enabled
+            and self._config["generate_nfo"]
+            and not self._config["moviepilot_organize"]
+        ):
+            self._logger.warning(
+                "已开启 NFO 但关闭 MoviePilot 原生整理：NFO 不会写入最终媒体库目录，绿联可能无法显示季号"
+            )
+        if (
+            self._enabled
+            and self._config["generate_nfo"]
+            and str(self._config.get("mode") or "download").strip().casefold() == "strm"
+        ):
+            self._logger.warning(
+                "当前为 STRM 模式：资源不会经过原生整理，也不会生成绿联所需的剧集 NFO"
+            )
+        self._debug_mode = self._config["debug_mode"]
+        self._configure_debug_logging()
+        self._load_ad_scan_events()
         self._source_config_origin = "未加载"
         self._source_config_error = ""
         # 智能助手始终读取 MoviePilot 全局配置；没有配置时由 AiTitleNormalizer 自动回退。
         # 保留旧版 ai_enabled 仅为兼容历史配置，不再让插件设置覆盖宿主设置。
         self._ai = AiTitleNormalizer(True, LOGGER)
         queue_data_path = self._queue_data_path()
-        if False and not self._enabled:
-            if self._acquire_queue_lock(queue_data_path):
-                try:
-                    DownloadQueue(
-                        load=lambda key, default=None: (
-                            default
-                            if (value := self.get_data(key)) is None
-                            else value
-                        ),
-                        save=lambda key, value: self.save_data(key, value),
-                        notify=self._notify,
-                        on_complete=self._record_completion,
-                        data_path=queue_data_path,
-                        max_concurrent_tasks=self._config[
-                            "max_concurrent_tasks"
-                        ],
-                        segment_thread_count=self._config[
-                            "segment_thread_count"
-                        ],
-                        allowed_private_ranges=self._probe_allowed_private_ranges(),
-                        ad_filter_regex=self._config["hls_ad_filter_regex"],
-                    )
-                finally:
-                    self._release_queue_lock()
-            self._queue = None
-        elif not self._acquire_queue_lock(queue_data_path):
+        if not self._acquire_queue_lock(queue_data_path):
             self._queue = None
             self._enabled = False
             self._source_config_error = self._queue_lock_error or "下载队列锁定失败"
@@ -1252,10 +1840,9 @@ class LunaTVSource(_PluginBase):
                     segment_thread_count=self._config["segment_thread_count"],
                     allowed_private_ranges=self._probe_allowed_private_ranges(),
                     ad_filter_regex=self._config["hls_ad_filter_regex"],
-                    stall_timeout_minutes=self._stall_timeout_minutes(),
+            download_proxy=self._effective_download_proxy(),
+                    on_ad_scan=self._record_ad_scan,
                 )
-                # 注入「失败后跨源重新搜索活链」的解析器（下载器在锁外调用）。
-                self._queue.set_fallback_resolver(self._resolve_fallback_sources)
             except Exception:
                 self._queue = None
                 self._release_queue_lock()
@@ -1279,15 +1866,12 @@ class LunaTVSource(_PluginBase):
                 self._source_health = {}
             loaded_source_health_meta = self.get_data(SOURCE_HEALTH_META_KEY) or {}
             if isinstance(loaded_source_health_meta, dict):
-                self._source_health_last_error = str(
-                    loaded_source_health_meta.get("last_error") or ""
+                self._source_health_last_error = _safe_error_message(
+                    loaded_source_health_meta.get("last_error"), ""
                 )
-                try:
-                    self._source_health_last_finished = float(
-                        loaded_source_health_meta.get("last_finished") or 0
-                    )
-                except (TypeError, ValueError):
-                    self._source_health_last_finished = 0.0
+                self._source_health_last_finished = _safe_float(
+                    loaded_source_health_meta.get("last_finished")
+                )
             else:
                 self._source_health_last_error = ""
                 self._source_health_last_finished = 0.0
@@ -1307,6 +1891,23 @@ class LunaTVSource(_PluginBase):
 
     def get_state(self) -> bool:
         return self._enabled
+
+    def _effective_download_proxy(self) -> str:
+        override = str(self._config.get("download_proxy") or "").strip()
+        if override:
+            return override
+        try:
+            from app.sdk.config import settings
+
+            value = str(settings.PROXY_HOST or "").strip()
+        except Exception:
+            return ""
+        try:
+            parse_proxy_url(value)
+        except ValueError as exc:
+            self._logger.warning("MoviePilot 全局代理配置无效，下载将直连：%s", exc)
+            return ""
+        return value
 
     @staticmethod
     def get_render_mode() -> Tuple[str, Optional[str]]:
@@ -1332,7 +1933,7 @@ class LunaTVSource(_PluginBase):
                     "type": "info" if root else "warning",
                     "variant": "tonal",
                     "text": (
-                            f"已启用，下载目录：{root}。任务按设置并发执行，完成后可刷新 Emby。"
+                        f"已启用，下载目录：{root}。任务按设置并发执行，完成后可刷新绿联云影音等已配置媒体服务器。"
                         if root
                         else "未找到下载目录。可在插件设置填写目录，或在 MoviePilot 目录设置中配置本地下载目录。"
                     ),
@@ -1353,29 +1954,126 @@ class LunaTVSource(_PluginBase):
         ]
 
     def get_api(self) -> List[Dict[str, Any]]:
+        response_object = _response_model(Dict[str, Any])
+        response_list = _response_model(List[Dict[str, Any]])
+        response_discover = response_list
+        if _schemas is not None and hasattr(_schemas, "MediaInfo"):
+            response_discover = (
+                _response_model(List[_schemas.MediaInfo]) or response_list
+            )
         return [
-            {"path": "/status", "endpoint": self.api_status, "methods": ["GET"], "auth": "bear"},
-            {"path": "/sources", "endpoint": self.api_sources, "methods": ["GET"], "auth": "bear"},
-            {"path": "/sources/refresh", "endpoint": self.api_source_refresh, "methods": ["POST"], "auth": "bear"},
-            {"path": "/sources/state", "endpoint": self.api_source_state, "methods": ["POST"], "auth": "bear"},
-            {"path": "/search", "endpoint": self.api_search, "methods": ["POST"], "auth": "bear"},
-            {"path": "/tmdb/search", "endpoint": self.api_tmdb_search, "methods": ["POST"], "auth": "bear"},
+            {
+                "path": "/status",
+                "endpoint": self.api_status,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "查询 LunaTV 运行状态",
+                "response_model": response_object,
+            },
+            {
+                "path": "/ad-filter",
+                "endpoint": self.api_ad_filter,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "读取 HLS 广告扫描记录",
+                "response_model": response_object,
+            },
+            {
+                "path": "/ad-filter/clear",
+                "endpoint": self.api_ad_filter_clear,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "清空 HLS 广告扫描记录",
+                "response_model": response_object,
+            },
+            {
+                "path": "/debug",
+                "endpoint": self.api_debug,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "切换广告扫描调试模式",
+                "response_model": response_object,
+            },
+            {
+                "path": "/sources",
+                "endpoint": self.api_sources,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "读取 LunaTV 来源清单",
+                "response_model": response_list,
+            },
+            {
+                "path": "/sources/refresh",
+                "endpoint": self.api_source_refresh,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "触发来源健康检查",
+                "response_model": response_object,
+            },
+            {
+                "path": "/sources/state",
+                "endpoint": self.api_source_state,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "启用或停用来源",
+                "response_model": response_object,
+            },
+            {
+                "path": "/search",
+                "endpoint": self.api_search,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "搜索 LunaTV 资源",
+                "response_model": response_list,
+            },
+            {
+                "path": "/tmdb/search",
+                "endpoint": self.api_tmdb_search,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "搜索 TMDB 候选作品",
+                "response_model": response_list,
+            },
             {
                 "path": "/discover",
                 "endpoint": self.api_discover,
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "LunaTV V3 探索数据源",
-                "response_model": (
-                    _schemas.Response[List[_schemas.MediaInfo]]
-                    if _schemas is not None and hasattr(_schemas, "Response") and hasattr(_schemas, "MediaInfo")
-                    else None
-                ),
+                "response_model": response_discover,
             },
-            {"path": "/download", "endpoint": self.api_download, "methods": ["POST"], "auth": "bear"},
-            {"path": "/tasks", "endpoint": self.api_tasks, "methods": ["GET"], "auth": "bear"},
-            {"path": "/sync", "endpoint": self.api_sync, "methods": ["POST"], "auth": "bear"},
-            {"path": "/tasks/{task_id}/retry", "endpoint": self.api_retry, "methods": ["POST"], "auth": "bear"},
+            {
+                "path": "/download",
+                "endpoint": self.api_download,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "加入 LunaTV 下载队列",
+                "response_model": response_object,
+            },
+            {
+                "path": "/tasks",
+                "endpoint": self.api_tasks,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "读取 LunaTV 下载任务",
+                "response_model": response_list,
+            },
+            {
+                "path": "/sync",
+                "endpoint": self.api_sync,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "触发订阅刷新",
+                "response_model": response_object,
+            },
+            {
+                "path": "/tasks/{task_id}/retry",
+                "endpoint": self.api_retry,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "重试 LunaTV 下载任务",
+                "response_model": response_object,
+            },
         ]
 
     def get_form_legacy(self) -> Tuple[List[dict], Dict[str, Any]]:
@@ -1386,6 +2084,32 @@ class LunaTVSource(_PluginBase):
                     {
                         "component": "VSwitch",
                         "props": {"model": "enabled", "label": "启用插件"},
+                    },
+                    {
+                        "component": "VSwitch",
+                        "props": {
+                            "model": "debug_mode",
+                            "label": "开启广告拦截调试模式",
+                            "hint": "在插件日志和工作台显示每次 HLS 扫描、拦截片段与时长；完成测试后可关闭。",
+                            "persistentHint": True,
+                        },
+                    },
+                    {
+                        "component": "VSwitch",
+                        "props": {
+                            "model": "generate_nfo",
+                            "label": "生成 NFO 元数据",
+                            "hint": "绿联兼容建议保持开启；原生整理会生成 tvshow.nfo、season.nfo 和单集同名 NFO。",
+                            "persistentHint": True,
+                        },
+                    },
+                    {
+                        "component": "VAlert",
+                        "props": {
+                            "type": "info",
+                            "variant": "tonal",
+                            "text": "目录、智能助手、TMDB 关联和媒体识别跟随 MoviePilot 全局设置；旧版同名配置仅为升级兼容保留，不在插件中重复配置。",
+                        },
                     },
                     {
                         "component": "VTextField",
@@ -1423,9 +2147,9 @@ class LunaTVSource(_PluginBase):
                     "component": "VTextField",
                     "props": {
                         "model": "probe_allowed_private_ranges",
-                            "label": "可信网络 CIDR（可选）",
-                            "placeholder": "10.0.0.0/8,192.168.0.0/16",
-                            "hint": "默认拒绝私网配置、CMS 和媒体地址；Fake-IP 或可信内网环境才填写 CIDR。",
+                        "label": "可信网络 CIDR（可选）",
+                        "placeholder": "10.0.0.0/8,192.168.0.0/16",
+                        "hint": "默认拒绝私网配置、CMS 和媒体地址；Fake-IP 或可信内网环境才填写 CIDR。",
                         "persistentHint": True,
                     },
                 },
@@ -1444,7 +2168,7 @@ class LunaTVSource(_PluginBase):
                         "props": {
                             "model": "mode",
                             "label": "处理方式",
-                            "hint": "只有“下载到本地并整理”会执行 HLS 广告分片过滤；STRM 是原始直链，不去广告。",
+                            "hint": "绿联需要季集信息时请选择“下载到本地并整理”；STRM 只保存原始直链，不经过原生整理，也不会生成 NFO。",
                             "persistentHint": True,
                             "items": [
                                 {"title": "下载到本地并整理（去广告）", "value": "download"},
@@ -1464,59 +2188,22 @@ class LunaTVSource(_PluginBase):
                         },
                     },
                     {
-                        "component": "VSwitch",
-                        "props": {
-                            "model": "source_fallback",
-                            "label": "下载失败自动换源",
-                            "hint": (
-                                "下载失败（403 / 源失效 / 连接异常）时，自动改用同一集在其它"
-                                "资源站的地址重试；全部候选都试完才判定为失败。"
-                                "仅在“按配置顺序选一个”策略下生效（“所有匹配源都排队”本身就是多源并行）。"
-                            ),
-                            "persistentHint": True,
-                        },
-                    },
-                    {
-                        "component": "VTextField",
-                        "props": {
-                            "model": "fallback_max_sources",
-                            "label": "换源最多尝试几个备选站",
-                            "type": "number",
-                            "min": MIN_FALLBACK_MAX_SOURCES,
-                            "max": MAX_FALLBACK_MAX_SOURCES,
-                            "step": 1,
-                            "hint": (
-                                f"范围 {MIN_FALLBACK_MAX_SOURCES}–{MAX_FALLBACK_MAX_SOURCES}，"
-                                f"默认 {DEFAULT_FALLBACK_MAX_SOURCES}；0 表示关闭换源。"
-                            ),
-                            "persistentHint": True,
-                        },
-                    },
-                    {
-                        "component": "VTextField",
-                        "props": {
-                            "model": "stall_timeout_minutes",
-                            "label": "无进展多久判定卡住（分钟）",
-                            "type": "number",
-                            "min": MIN_STALL_TIMEOUT_MINUTES,
-                            "max": MAX_STALL_TIMEOUT_MINUTES,
-                            "step": 1,
-                            "hint": (
-                                f"下载中但进度长时间不动（既未完成也未报错）超过该时长，"
-                                f"即中止并自动换源；范围 {MIN_STALL_TIMEOUT_MINUTES}–"
-                                f"{MAX_STALL_TIMEOUT_MINUTES}，默认 "
-                                f"{DEFAULT_STALL_TIMEOUT_MINUTES}；0 表示关闭（只有真正失败才换源）。"
-                            ),
-                            "persistentHint": True,
-                        },
-                    },
-                    {
                         "component": "VTextField",
                         "props": {
                             "model": "download_root",
                             "label": "下载目录（可留空，自动复用 MoviePilot）",
                             "placeholder": "/media/incoming/lunatv",
                             "hint": "填写后优先使用此目录；留空则按媒体类型读取 MoviePilot 的本地下载目录。",
+                            "persistentHint": True,
+                        },
+                    },
+                    {
+                        "component": "VTextField",
+                        "props": {
+                            "model": "download_proxy",
+                            "label": "下载代理（可选）",
+                            "placeholder": "http://192.168.1.2:7890 或 socks5://192.168.1.2:7890",
+                        "hint": "留空使用 MoviePilot 全局代理；填写时覆盖全局设置。作用于媒体分片和 N_m3u8DL-RE 的 GitHub 下载。",
                             "persistentHint": True,
                         },
                     },
@@ -1554,15 +2241,6 @@ class LunaTVSource(_PluginBase):
                         },
                     },
                     {
-                        "component": "VSwitch",
-                        "props": {
-                            "model": "use_moviepilot_dirs",
-                            "label": "自动读取 MoviePilot 目录设置",
-                            "hint": "按电影/电视剧匹配已配置的本地下载目录；远程存储不会直接写入。",
-                            "persistentHint": True,
-                        },
-                    },
-                    {
                         "component": "VTextField",
                         "props": {
                             "model": "ffmpeg_path",
@@ -1577,24 +2255,33 @@ class LunaTVSource(_PluginBase):
                             "label": "队列间隔（分钟）",
                             "placeholder": "1",
                             "type": "number",
+                            "min": MIN_QUEUE_MINUTES,
+                            "max": MAX_QUEUE_MINUTES,
+                            "step": 1,
                         },
                     },
                     {
-                        "component": "VSwitch",
+                        "component": "VTextField",
                         "props": {
-                            "model": "ai_enabled",
-                            "label": "启用系统智能助手识别",
-                            "hint": "复用 MoviePilot 智能助手配置（DeepSeek 等），自动清理片名后再查 TMDB/CMS；未配置时自动回退原名称。",
-                            "persistentHint": True,
+                            "model": "poll_minutes",
+                            "label": "订阅刷新间隔（分钟）",
+                            "placeholder": str(DEFAULT_POLL_MINUTES),
+                            "type": "number",
+                            "min": MIN_POLL_MINUTES,
+                            "max": MAX_POLL_MINUTES,
+                            "step": 1,
                         },
                     },
                     {
-                        "component": "VSwitch",
+                        "component": "VTextField",
                         "props": {
-                            "model": "tmdb_association",
-                            "label": "搜索后自动关联 TMDB",
-                            "hint": "使用 MoviePilot 原生识别链给资源预选作品和季数；未匹配时仍可手动处理。",
-                            "persistentHint": True,
+                            "model": "request_timeout",
+                            "label": "请求超时（秒）",
+                            "placeholder": str(DEFAULT_REQUEST_TIMEOUT),
+                            "type": "number",
+                            "min": MIN_REQUEST_TIMEOUT,
+                            "max": MAX_REQUEST_TIMEOUT,
+                            "step": 0.5,
                         },
                     },
                     {
@@ -1602,16 +2289,7 @@ class LunaTVSource(_PluginBase):
                         "props": {
                             "model": "moviepilot_organize",
                             "label": "下载后调用 MoviePilot 整理链",
-                            "hint": "关闭时直接写入上面的下载目录；开启后由 MoviePilot 原生整理规则接管。",
-                            "persistentHint": True,
-                        },
-                    },
-                    {
-                        "component": "VSwitch",
-                        "props": {
-                            "model": "native_recognize",
-                            "label": "允许 MoviePilot 识别 LunaTV 媒体",
-                            "hint": "让 V3 全局媒体链按 lunatv 媒体身份读取详情；只处理本插件来源，不影响 TMDB 等其它来源。",
+                            "hint": "绿联兼容必须保持开启；NFO 由原生整理链写入最终媒体库目录。关闭时直接写入下载目录。",
                             "persistentHint": True,
                         },
                     },
@@ -1620,8 +2298,8 @@ class LunaTVSource(_PluginBase):
                         "props": {
                             "model": "mediaserver_name",
                             "label": "完成后刷新媒体服务器（可选）",
-                            "placeholder": "Emby",
-                            "hint": "留空则刷新所有已启用媒体服务器；播放仍在 Emby/Jellyfin 页面完成。",
+                            "placeholder": "绿联云影音",
+                            "hint": "先在 MoviePilot 添加并启用绿联影视，再填写同名服务器；留空刷新所有已启用服务器。整理后的文件和 NFO 由绿联影视中心读取。",
                             "persistentHint": True,
                         },
                     },
@@ -1637,16 +2315,16 @@ class LunaTVSource(_PluginBase):
             }
         ], {
             "enabled": False,
+            "debug_mode": False,
+            "generate_nfo": True,
             "config_url": DEFAULT_CONFIG_URL,
             "source_allowlist": "",
             "probe_allowed_private_ranges": "",
             "hls_ad_filter_regex": DEFAULT_HLS_AD_FILTER_REGEX,
             "mode": "download",
             "source_strategy": "first",
-            "source_fallback": True,
-            "fallback_max_sources": DEFAULT_FALLBACK_MAX_SOURCES,
-            "stall_timeout_minutes": DEFAULT_STALL_TIMEOUT_MINUTES,
             "download_root": "",
+            "download_proxy": "",
             "use_moviepilot_dirs": True,
             "ffmpeg_path": "ffmpeg",
             "request_timeout": 15,
@@ -1680,9 +2358,27 @@ class LunaTVSource(_PluginBase):
                     {
                         "component": "VSwitch",
                         "props": {
+                            "model": "debug_mode",
+                            "label": "开启广告拦截调试模式",
+                            "hint": "在插件日志和工作台显示每次 HLS 扫描、拦截片段与时长；完成测试后可关闭。",
+                            "persistentHint": True,
+                        },
+                    },
+                    {
+                        "component": "VSwitch",
+                        "props": {
                             "model": "generate_nfo",
                             "label": "生成 NFO 元数据",
-                            "hint": "开启后，下载完成并由 MoviePilot 原生整理时生成 NFO。",
+                            "hint": "绿联兼容建议保持开启：原生整理会在媒体库目标目录生成 tvshow.nfo、season.nfo 和单集同名 NFO；关闭或使用 STRM 时不会生成这些文件。",
+                            "persistentHint": True,
+                        },
+                    },
+                    {
+                        "component": "VSwitch",
+                        "props": {
+                            "model": "moviepilot_organize",
+                            "label": "下载后调用 MoviePilot 整理链",
+                            "hint": "绿联兼容必须保持开启；NFO 由原生整理链写入最终媒体库目录。",
                             "persistentHint": True,
                         },
                     },
@@ -1692,6 +2388,57 @@ class LunaTVSource(_PluginBase):
                             "model": "config_url",
                             "label": "LunaTV 配置地址",
                             "placeholder": DEFAULT_CONFIG_URL,
+                        },
+                    },
+                    {
+                        "component": "VTextField",
+                        "props": {
+                            "model": "source_allowlist",
+                            "label": "启用资源站（可选，逗号分隔）",
+                            "placeholder": "留空使用配置中的全部来源",
+                            "hint": "只在需要限制来源时填写；来源地址和权限仍由你的 LunaTV 配置负责。",
+                            "persistentHint": True,
+                        },
+                    },
+                    {
+                        "component": "VSelect",
+                        "props": {
+                            "model": "source_strategy",
+                            "label": "订阅资源站策略",
+                            "items": [
+                                {"title": "按配置顺序选一个（推荐）", "value": "first"},
+                                {"title": "所有匹配源都排队", "value": "all"},
+                            ],
+                        },
+                    },
+                    {
+                        "component": "VTextField",
+                        "props": {
+                            "model": "download_root",
+                            "label": "下载目录覆盖（可选）",
+                            "placeholder": "留空，复用 MoviePilot 目录设置",
+                            "hint": "填写后优先使用；留空则按订阅保存目录和 MoviePilot 本地目录设置选择。",
+                            "persistentHint": True,
+                        },
+                    },
+                    {
+                        "component": "VTextField",
+                        "props": {
+                            "model": "download_proxy",
+                            "label": "下载代理（可选）",
+                            "placeholder": "http://192.168.1.2:7890 或 socks5://192.168.1.2:7890",
+                        "hint": "留空使用 MoviePilot 全局代理；填写时覆盖全局设置。作用于媒体分片和 N_m3u8DL-RE 的 GitHub 下载。",
+                            "persistentHint": True,
+                        },
+                    },
+                    {
+                        "component": "VTextField",
+                        "props": {
+                            "model": "ffmpeg_path",
+                            "label": "ffmpeg 路径",
+                            "placeholder": "ffmpeg",
+                            "hint": "通常保持默认值；只有 MoviePilot 容器内的 ffmpeg 不在 PATH 时才填写绝对路径。",
+                            "persistentHint": True,
                         },
                     },
                     {
@@ -1710,41 +2457,99 @@ class LunaTVSource(_PluginBase):
                             "persistentHint": True,
                         },
                     },
-                {
-                    "component": "VTextField",
-                    "props": {
-                        "model": "probe_allowed_private_ranges",
+                    {
+                        "component": "VTextField",
+                        "props": {
+                            "model": "poll_minutes",
+                            "label": "订阅刷新间隔（分钟）",
+                            "type": "number",
+                            "min": MIN_POLL_MINUTES,
+                            "max": MAX_POLL_MINUTES,
+                            "step": 1,
+                            "hint": (
+                                f"范围 {MIN_POLL_MINUTES}–{MAX_POLL_MINUTES}，"
+                                f"默认 {DEFAULT_POLL_MINUTES}。"
+                            ),
+                            "persistentHint": True,
+                        },
+                    },
+                    {
+                        "component": "VTextField",
+                        "props": {
+                            "model": "request_timeout",
+                            "label": "请求超时（秒）",
+                            "type": "number",
+                            "min": MIN_REQUEST_TIMEOUT,
+                            "max": MAX_REQUEST_TIMEOUT,
+                            "step": 0.5,
+                            "hint": (
+                                f"范围 {MIN_REQUEST_TIMEOUT:g}–{MAX_REQUEST_TIMEOUT:g} 秒，"
+                                f"默认 {DEFAULT_REQUEST_TIMEOUT:g}。"
+                            ),
+                            "persistentHint": True,
+                        },
+                    },
+                    {
+                        "component": "VTextField",
+                        "props": {
+                            "model": "queue_minutes",
+                            "label": "队列间隔（分钟）",
+                            "type": "number",
+                            "min": MIN_QUEUE_MINUTES,
+                            "max": MAX_QUEUE_MINUTES,
+                            "step": 1,
+                            "hint": (
+                                f"范围 {MIN_QUEUE_MINUTES}–{MAX_QUEUE_MINUTES}，"
+                                f"默认 {DEFAULT_QUEUE_MINUTES}。"
+                            ),
+                            "persistentHint": True,
+                        },
+                    },
+                    {
+                        "component": "VTextField",
+                        "props": {
+                            "model": "mediaserver_name",
+                            "label": "完成后刷新媒体服务器（可选）",
+                            "placeholder": "填写 MoviePilot 中的服务器名称，例如绿联云影音",
+                            "hint": "先在 MoviePilot 添加并启用绿联影视，再填写同名服务器；留空刷新所有已启用服务器。整理后的文件和 NFO 由绿联影视中心读取。",
+                            "persistentHint": True,
+                        },
+                    },
+                    {
+                        "component": "VTextField",
+                        "props": {
+                            "model": "probe_allowed_private_ranges",
                             "label": "可信网络 CIDR（可选）",
                             "placeholder": "10.0.0.0/8,192.168.0.0/16",
                             "hint": "默认拒绝私网配置、CMS 和媒体地址；Fake-IP 或可信内网环境才填写 CIDR。",
-                        "persistentHint": True,
+                            "persistentHint": True,
+                        },
                     },
-                },
-                {
-                    "component": "VTextField",
-                    "props": {
-                        "model": "hls_ad_filter_regex",
-                        "label": "HLS 广告分片 URL 正则（可选）",
-                        "placeholder": DEFAULT_HLS_AD_FILTER_REGEX,
-                        "hint": "匹配到的分片由 N_m3u8DL-RE 跳过；留空仅按闭合 CUE-OUT/CUE-IN 去除。",
-                        "persistentHint": True,
+                    {
+                        "component": "VTextField",
+                        "props": {
+                            "model": "hls_ad_filter_regex",
+                            "label": "HLS 广告分片 URL 正则（可选）",
+                            "placeholder": DEFAULT_HLS_AD_FILTER_REGEX,
+                            "hint": "匹配到的分片由 N_m3u8DL-RE 跳过；留空仅按闭合 CUE-OUT/CUE-IN 去除。",
+                            "persistentHint": True,
+                        },
                     },
-                },
-                {
-                    "component": "VSelect",
-                    "props": {
-                        "model": "mode",
-                        "label": "处理方式",
-                        "hint": "只有“下载到本地并整理”会执行 HLS 广告分片过滤；STRM 是原始直链，不去广告。",
-                        "persistentHint": True,
-                        "items": [
-                            {"title": "下载到本地并整理（去广告）", "value": "download"},
-                            {"title": "生成 STRM（原始直链，不去广告）", "value": "strm"},
-                        ],
+                    {
+                        "component": "VSelect",
+                        "props": {
+                            "model": "mode",
+                            "label": "处理方式",
+                            "hint": "绿联需要季集信息时请选择本地下载并整理；STRM 只保存原始直链，不生成 NFO。",
+                            "persistentHint": True,
+                            "items": [
+                                {"title": "下载到本地并整理（去广告）", "value": "download"},
+                                {"title": "生成 STRM（原始直链，不去广告）", "value": "strm"},
+                            ],
+                        },
                     },
-                },
-                {
-                    "component": "VTextField",
+                    {
+                        "component": "VTextField",
                         "props": {
                             "model": "max_concurrent_tasks",
                             "label": "同时下载任务数",
@@ -1781,24 +2586,22 @@ class LunaTVSource(_PluginBase):
                         "props": {
                             "type": "info",
                             "variant": "tonal",
-                        "text": "无需重复配置 DeepSeek、TMDB、下载目录、整理规则、Emby 或链接权限；订阅地址内的资源站全部读取。任务按设置并发执行，目录内没有正在下载的缓存文件后才显示完整文件夹。",
+                            "text": "DeepSeek、TMDB、整理规则和链接权限沿用 MoviePilot 全局设置；下载目录可留空复用宿主设置。任务按设置并发执行，目录内没有正在下载的缓存文件后才显示完整文件夹。",
                         },
                     },
                 ],
             }
         ], {
             "enabled": False,
-            "generate_nfo": False,
+            "debug_mode": False,
+            "generate_nfo": True,
             "config_url": DEFAULT_CONFIG_URL,
-        "source_allowlist": "",
-        "probe_allowed_private_ranges": "",
-        "hls_ad_filter_regex": DEFAULT_HLS_AD_FILTER_REGEX,
+            "source_allowlist": "",
+            "probe_allowed_private_ranges": "",
+            "hls_ad_filter_regex": DEFAULT_HLS_AD_FILTER_REGEX,
             "source_strategy": "first",
-            "source_fallback": True,
-            "fallback_max_sources": DEFAULT_FALLBACK_MAX_SOURCES,
-            "stall_timeout_minutes": DEFAULT_STALL_TIMEOUT_MINUTES,
             "download_root": "",
-            "use_moviepilot_dirs": True,
+            "download_proxy": "",
             "mode": "download",
             "ffmpeg_path": "ffmpeg",
             "request_timeout": 15,
@@ -1807,33 +2610,38 @@ class LunaTVSource(_PluginBase):
             "queue_minutes": 1,
             "max_concurrent_tasks": DEFAULT_MAX_CONCURRENT_TASKS,
             "segment_thread_count": DEFAULT_SEGMENT_THREAD_COUNT,
-            "ai_enabled": True,
-            "tmdb_association": True,
             "moviepilot_organize": True,
-            "native_recognize": True,
             "mediaserver_name": "",
         }
 
     def get_service(self) -> List[Dict[str, Any]]:
         if not self._enabled:
             return []
-        refresh_minutes = max(5, int(self._config.get("poll_minutes") or 30))
-        source_check_minutes = int(
-            self._config.get("source_check_minutes")
-            or DEFAULT_SOURCE_CHECK_MINUTES
+        refresh_minutes = _bounded_int(
+            self._config.get("poll_minutes"),
+            DEFAULT_POLL_MINUTES,
+            MIN_POLL_MINUTES,
+            MAX_POLL_MINUTES,
         )
-        queue_minutes = max(1, int(self._config.get("queue_minutes") or 1))
+        source_check_minutes = _bounded_int(
+            self._config.get("source_check_minutes"),
+            DEFAULT_SOURCE_CHECK_MINUTES,
+            MIN_SOURCE_CHECK_MINUTES,
+            MAX_SOURCE_CHECK_MINUTES,
+        )
+        queue_minutes = _bounded_int(
+            self._config.get("queue_minutes"),
+            DEFAULT_QUEUE_MINUTES,
+            MIN_QUEUE_MINUTES,
+            MAX_QUEUE_MINUTES,
+        )
         refresh_trigger: Any
         source_trigger: Any
         queue_trigger: Any
-        if CronTrigger is not None:
-            refresh_trigger = CronTrigger(minute=f"*/{refresh_minutes}")
-            queue_trigger = CronTrigger(minute=f"*/{queue_minutes}")
-            source_trigger = (
-                IntervalTrigger(minutes=source_check_minutes)
-                if IntervalTrigger is not None
-                else "interval"
-            )
+        if IntervalTrigger is not None:
+            refresh_trigger = IntervalTrigger(minutes=refresh_minutes)
+            queue_trigger = IntervalTrigger(minutes=queue_minutes)
+            source_trigger = IntervalTrigger(minutes=source_check_minutes)
         else:  # pragma: no cover - fallback for standalone tests
             refresh_trigger = source_trigger = queue_trigger = "interval"
         return [
@@ -1861,6 +2669,7 @@ class LunaTVSource(_PluginBase):
         ]
 
     def stop_service(self) -> None:
+        self._cancel_subscription_refresh()
         with self._source_health_lock:
             self._enabled = False
             self._source_health_stop.set()
@@ -1906,6 +2715,17 @@ class LunaTVSource(_PluginBase):
             else _source_keys(configured_allowlist)
         )
 
+    def _request_timeout(self) -> float:
+        """Return the normalized network timeout for every outbound request."""
+        timeout = _bounded_float(
+            self._config.get("request_timeout"),
+            DEFAULT_REQUEST_TIMEOUT,
+            MIN_REQUEST_TIMEOUT,
+            MAX_REQUEST_TIMEOUT,
+        )
+        self._config["request_timeout"] = timeout
+        return timeout
+
     def _cached_source_catalog(self) -> List[CmsSource]:
         """Read the persisted catalog without contacting the remote config URL."""
 
@@ -1931,10 +2751,7 @@ class LunaTVSource(_PluginBase):
 
     @staticmethod
     def _source_health_generation(record: Dict[str, Any]) -> int:
-        try:
-            return max(0, int(record.get("generation") or 0))
-        except (TypeError, ValueError):
-            return 0
+        return _safe_int(record.get("generation"), minimum=0)
 
     def _source_health_record(self, source: CmsSource) -> Dict[str, Any]:
         with self._source_health_lock:
@@ -1943,7 +2760,7 @@ class LunaTVSource(_PluginBase):
                 # Keep an explicit manual disable across endpoint changes, but a
                 # previous endpoint's health result must not leak to the new URL.
                 return {
-                    "manual_disabled": bool(record.get("manual_disabled")),
+                    "manual_disabled": _bool(record.get("manual_disabled")),
                     "generation": self._source_health_generation(record),
                 }
             return record
@@ -1962,8 +2779,8 @@ class LunaTVSource(_PluginBase):
             check_state = "idle"
 
         configured_searchable = self._configured_source_searchable(source)
-        manual_disabled = bool(record.get("manual_disabled"))
-        search_forbidden = bool(record.get("search_forbidden"))
+        manual_disabled = _bool(record.get("manual_disabled"))
+        search_forbidden = _bool(record.get("search_forbidden"))
         health_status = str(record.get("health_status") or "unchecked")
         display_health_status = "pending" if check_state == "pending" else health_status
 
@@ -1972,8 +2789,8 @@ class LunaTVSource(_PluginBase):
             configured_searchable
             and not manual_disabled
         )
-        network_successes = max(0, int(record.get("network_successes") or 0))
-        network_failures = max(0, int(record.get("network_failures") or 0))
+        network_successes = _safe_int(record.get("network_successes"), minimum=0)
+        network_failures = _safe_int(record.get("network_failures"), minimum=0)
 
         payload.update(
             {
@@ -1990,15 +2807,17 @@ class LunaTVSource(_PluginBase):
                 "network_label": (
                     "配置禁用"
                     if manual_disabled or not configured_searchable
+                    else "源站在线，搜索受限"
+                    if search_forbidden
                     else "网络正常"
                     if health_status == "healthy"
                     else "网络不通"
                     if health_status == "failed"
                     else "待检查"
                 ),
-                "last_checked": float(record.get("last_checked") or 0),
-                "last_error": str(record.get("last_error") or ""),
-                "failures": max(0, int(record.get("failures") or 0)),
+                "last_checked": _safe_float(record.get("last_checked")),
+                "last_error": _safe_error_message(record.get("last_error"), ""),
+                "failures": _safe_int(record.get("failures"), minimum=0),
                 "network_successes": network_successes,
                 "network_failures": network_failures,
             }
@@ -2010,6 +2829,9 @@ class LunaTVSource(_PluginBase):
         elif display_health_status == "pending":
             health_label = "待检查"
             disabled_reason = ""
+        elif search_forbidden:
+            health_label = "搜索受限"
+            disabled_reason = "search_restricted"
         elif health_status == "failed":
             health_label = "网络不通"
             disabled_reason = "network"
@@ -2026,8 +2848,20 @@ class LunaTVSource(_PluginBase):
                 "disabled_reason": disabled_reason,
                 "status": "ready" if enabled else "error",
                 "status_label": "已启用" if enabled else health_label,
-                "search_status": "supported" if enabled else "disabled",
-                "search_label": "支持" if enabled else health_label,
+                "search_status": (
+                    "restricted"
+                    if search_forbidden and enabled
+                    else "supported"
+                    if enabled
+                    else "disabled"
+                ),
+                "search_label": (
+                    "搜索受限"
+                    if search_forbidden and enabled
+                    else "支持"
+                    if enabled
+                    else health_label
+                ),
             }
         )
         return payload
@@ -2041,7 +2875,7 @@ class LunaTVSource(_PluginBase):
             health_revision = self._source_health_revision
         client = AppleCmsClient(
             sources=sources,
-            timeout=float(self._config.get("request_timeout") or 15),
+            timeout=self._request_timeout(),
             allowed_private_ranges=self._probe_allowed_private_ranges(),
         )
         client._lunatv_health_revision = health_revision
@@ -2177,7 +3011,7 @@ class LunaTVSource(_PluginBase):
                         or self._source_health_stop is not stop_event
                     ):
                         return []
-            error = str(exc)
+            error = _safe_error_message(exc, "远程配置加载失败")
             cached = self._sources_from_cache(self.get_data(SOURCE_CACHE_KEY), allowlist)
             if cached:
                 if not set_status("本地缓存", error):
@@ -2195,8 +3029,7 @@ class LunaTVSource(_PluginBase):
 
     @staticmethod
     def _source_health_error(exc: Exception) -> str:
-        message = str(exc or exc.__class__.__name__).strip()
-        return (message or exc.__class__.__name__)[:240]
+        return _safe_error_message(exc, exc.__class__.__name__)
 
     def _persist_source_health_locked(
         self, updates: Dict[str, Dict[str, Any]]
@@ -2223,7 +3056,7 @@ class LunaTVSource(_PluginBase):
                 stop_event.is_set() or self._source_health_stop is not stop_event
             ):
                 return
-            self._source_health_last_error = str(error or "")[:240]
+            self._source_health_last_error = _safe_error_message(error, "")
             self._source_health_last_finished = time.time()
             try:
                 self.save_data(
@@ -2302,7 +3135,7 @@ class LunaTVSource(_PluginBase):
         else:
             catalog = self._load_sources(
                 str(self._config.get("config_url") or DEFAULT_CONFIG_URL),
-                timeout=float(self._config.get("request_timeout") or 15),
+                timeout=self._request_timeout(),
                 allowlist=self._source_allowlist(),
                 stop_event=stop_event,
             )
@@ -2333,7 +3166,7 @@ class LunaTVSource(_PluginBase):
             with self._source_health_lock:
                 persisted_record = dict(self._source_health.get(key) or {})
                 record = self._source_health_record(source)
-            if bool(record.get("manual_disabled")) and key != source_key:
+            if _bool(record.get("manual_disabled")) and key != source_key:
                 skipped_manual += 1
                 continue
             expected_generations[key] = self._source_health_generation(record)
@@ -2347,7 +3180,7 @@ class LunaTVSource(_PluginBase):
                     "last_error": (
                         f"配置标记：{configured.get('search_label') or configured.get('status_label') or '不可搜索'}"
                     ),
-                    "failures": max(1, int(record.get("failures") or 0)),
+                    "failures": max(1, _safe_int(record.get("failures"), minimum=0)),
                 }
                 continue
             candidates.append(source)
@@ -2365,8 +3198,10 @@ class LunaTVSource(_PluginBase):
                     for key, update in candidate_updates.items()
                     if (
                         key == source_key
-                        or not bool(
-                            (self._source_health.get(key) or {}).get("manual_disabled")
+                        or not _bool(
+                            (self._source_health.get(key) or {}).get(
+                                "manual_disabled"
+                            )
                         )
                     )
                     and self._source_health_generation(
@@ -2407,7 +3242,7 @@ class LunaTVSource(_PluginBase):
 
         timeout = min(
             10.0,
-            max(2.0, float(self._config.get("request_timeout") or 15)),
+            max(2.0, self._request_timeout()),
         )
         client = AppleCmsClient(
             sources=candidates,
@@ -2434,14 +3269,14 @@ class LunaTVSource(_PluginBase):
                     source, error = future.result()
                     key = source.key.lower()
                     previous = self._source_health_record(source)
-                    failures = max(0, int(previous.get("failures") or 0))
-                    network_successes = max(
-                        0, int(previous.get("network_successes") or 0)
+                    failures = _safe_int(previous.get("failures"), minimum=0)
+                    network_successes = _safe_int(
+                        previous.get("network_successes"), minimum=0
                     )
-                    network_failures = max(
-                        0, int(previous.get("network_failures") or 0)
+                    network_failures = _safe_int(
+                        previous.get("network_failures"), minimum=0
                     )
-                    search_forbidden = bool(
+                    search_forbidden = _bool(
                         error and "禁止关键词搜索" in error
                     )
                     update = {
@@ -2582,21 +3417,20 @@ class LunaTVSource(_PluginBase):
             return False
 
     def _source_health_due(self) -> bool:
-        interval = int(
-            self._config.get("source_check_minutes")
-            or DEFAULT_SOURCE_CHECK_MINUTES
+        interval = _bounded_int(
+            self._config.get("source_check_minutes"),
+            DEFAULT_SOURCE_CHECK_MINUTES,
+            MIN_SOURCE_CHECK_MINUTES,
+            MAX_SOURCE_CHECK_MINUTES,
         )
         cutoff = time.time() - interval * 60
         active_sources = 0
         for source in self._cached_source_catalog():
             record = self._source_health_record(source)
-            if bool(record.get("manual_disabled")):
+            if _bool(record.get("manual_disabled")):
                 continue
             active_sources += 1
-            try:
-                last_checked = float(record.get("last_checked") or 0)
-            except (TypeError, ValueError):
-                last_checked = 0.0
+            last_checked = _safe_float(record.get("last_checked"))
             if (
                 str(record.get("api") or "") != source.api
                 or str(record.get("health_status") or "") not in {"healthy", "failed"}
@@ -2624,6 +3458,44 @@ class LunaTVSource(_PluginBase):
             return _HostMediaSource(media_source)
         except Exception:
             return media_source
+
+    @staticmethod
+    def _host_native_media_source(media_source: Any) -> Any:
+        """只在宿主认识该来源时返回枚举值，插件自定义来源返回 None。"""
+
+        if _HostMediaSource is None:
+            return None
+        try:
+            return _HostMediaSource(str(media_source or "").strip())
+        except Exception:
+            return None
+
+    def _transfer_media_identity(self, task: DownloadTask) -> Tuple[Any, Optional[str]]:
+        """挑选宿主整理链能解析的媒体身份，解析不了就省略身份。
+
+        宿主收到显式 media_source/media_id 时会强制重新识别，识别失败即
+        中止整理，所以这里不能把宿主不认识的来源原样传下去：宿主原生身份
+        （TMDB 等）直接透传，插件自身的 CMS 身份补成 ``source:vod`` 组合 ID
+        交给本插件的识别器，其余情况返回空身份让宿主按文件名识别。
+        """
+
+        host_source = str(getattr(task, "host_media_source", "") or "").strip()
+        host_id = str(getattr(task, "host_media_id", "") or "").strip()
+        if host_source and host_id:
+            native = self._host_native_media_source(host_source)
+            if native is not None:
+                return native, host_id
+        media_id = str(getattr(task, "media_id", "") or "").strip()
+        if media_id and media_id != "native":
+            if ":" in media_id:
+                return self._host_media_source_value(PLUGIN_MEDIA_SOURCE), media_id
+            source_key = str(getattr(task, "source_key", "") or "").strip()
+            if source_key and source_key != PLUGIN_MEDIA_SOURCE:
+                return (
+                    self._host_media_source_value(PLUGIN_MEDIA_SOURCE),
+                    f"{source_key}:{media_id}",
+                )
+        return None, None
 
     @staticmethod
     def _host_media_type(media_type: str) -> Any:
@@ -2691,7 +3563,29 @@ class LunaTVSource(_PluginBase):
 
     @classmethod
     def _media_classification_snapshot(cls, media: Any) -> Dict[str, Any]:
+        if isinstance(media, dict) and any(
+            key in media
+            for key in (
+                "media_category_id",
+                "media_category",
+                "classification_rule_id",
+                "classification_policy_revision",
+                "classification_source",
+            )
+        ):
+            return dict(media)
         classification = _field(media, "classification", None)
+        if classification is None and isinstance(media, dict) and any(
+            key in media
+            for key in (
+                "effective",
+                "category_id",
+                "category_path",
+                "rule_id",
+                "policy_revision",
+            )
+        ):
+            classification = media
         effective = _field(classification, "effective", None) if classification else None
         effective = effective or classification
         if not effective:
@@ -2707,15 +3601,27 @@ class LunaTVSource(_PluginBase):
         }
         for target, names in (
             ("media_category_id", ("category_id", "media_category_id", "id")),
-            ("media_category", ("category_path", "category", "media_category", "name", "label", "path")),
+            (
+                "media_category",
+                (
+                    "category_path",
+                    "category",
+                    "media_category",
+                    "name",
+                    "label",
+                    "path",
+                ),
+            ),
             ("classification_rule_id", ("rule_id", "classification_rule_id")),
-            ("classification_policy_revision", ("policy_revision", "classification_policy_revision", "revision")),
+            (
+                "classification_policy_revision",
+                ("policy_revision", "classification_policy_revision", "revision"),
+            ),
             ("classification_source", ("source", "classification_source")),
         ):
             for name in names:
                 value = _field(effective, name, None)
-                if value in (None, ""):
-                    # 策略修订号等字段挂在求值结果上，而不在 effective 选择项里。
+                if value in (None, "") and target == "classification_policy_revision":
                     value = _field(classification, name, None)
                 if value not in (None, ""):
                     payload[target] = (
@@ -2725,6 +3631,33 @@ class LunaTVSource(_PluginBase):
                     )
                     break
         return payload
+
+    @classmethod
+    def _classification_from_context(
+        cls,
+        *candidates: Any,
+        explicit: Any = None,
+        media_source: Any = None,
+        media_id: Any = None,
+    ) -> Dict[str, Any]:
+        """Extract one host classification snapshot from native call context."""
+        for candidate in candidates:
+            snapshot = cls._media_classification_snapshot(candidate)
+            if snapshot:
+                break
+        else:
+            snapshot = cls._media_classification_snapshot(explicit)
+        if not snapshot and isinstance(explicit, dict):
+            snapshot = dict(explicit)
+        if not snapshot:
+            return {}
+        if media_source is not None:
+            snapshot.setdefault(
+                "media_source", _coerce_media_identity_source(media_source)
+            )
+        if media_id not in (None, ""):
+            snapshot.setdefault("media_id", str(media_id).strip())
+        return snapshot
 
     @classmethod
     def _classification_for_identity(
@@ -2781,13 +3714,13 @@ class LunaTVSource(_PluginBase):
                 payload[name] = value
         return payload
 
-    def _media_info(
+    def _media_info_fields(
         self,
         result: CmsResult,
         association: Optional[Dict[str, Any]] = None,
         season_only: bool = False,
-    ) -> Any:
-        """将 CMS 结果转换成 V3 原生 MediaInfo，供探索/订阅/整理链复用。"""
+    ) -> Dict[str, Any]:
+        """构造探索、订阅与识别链共用的媒体信息字段。"""
         seasons: Dict[int, List[int]] = {}
         for episode in result.episodes:
             if episode.season_known:
@@ -2798,23 +3731,19 @@ class LunaTVSource(_PluginBase):
             if season_start > 0 and season_start == season_end:
                 seasons[season_start] = []
 
-        if _schemas is None or not hasattr(_schemas, "MediaInfo"):
-            payload = result.to_dict()
-            if season_only:
-                payload["episodes"] = []
-            payload["seasons"] = {
-                season: [] if season_only else sorted(set(value))
-                for season, value in seasons.items()
-            }
-            return payload
-
         association = association or {}
         title = normalize_media_title(result.title)
-        title_year = f"{title} ({result.year})" if result.year else title
+        # 命名年必须与作品身份一致：CMS 每季行常写该季的播出年，直接沿用会让
+        # 整理链把同一部剧的各季落进不同年份目录，绿联/Emby 便出现同剧多条目。
+        # 电视剧在 TMDB 关联成功时统一改用作品首播年；电影行年份即作品年。
+        year = result.year or None
+        if result.media_type == "tv" and association.get("status") == "matched":
+            year = str(association.get("year") or "").strip() or year
+        title_year = f"{title} ({year})" if year else title
         fields: Dict[str, Any] = {
             "type": "电视剧" if result.media_type == "tv" else "电影",
             "title": title,
-            "year": result.year or None,
+            "year": year,
             "title_year": title_year,
             "media_source": self._host_media_source(),
             "media_id": f"{result.source_key}:{result.vod_id}",
@@ -2829,10 +3758,28 @@ class LunaTVSource(_PluginBase):
         for field in ("poster_path", "backdrop_path", "overview", "vote_average", "release_date"):
             if association.get(field) not in (None, ""):
                 fields[field] = association[field]
+        if fields.get("poster_path") in (None, "") and result.poster_path:
+            fields["poster_path"] = result.poster_path
 
         classification_facts = extract_classification_facts(result)
         if classification_protocol_available() and classification_facts:
             fields["classification_facts"] = classification_facts
+        return fields
+
+    def _media_info(
+        self,
+        result: CmsResult,
+        association: Optional[Dict[str, Any]] = None,
+        season_only: bool = False,
+    ) -> Any:
+        """将 CMS 结果转换成 V3 原生 MediaInfo schema，供探索/订阅 API 复用。"""
+        fields = self._media_info_fields(result, association, season_only)
+        if _schemas is None or not hasattr(_schemas, "MediaInfo"):
+            payload = result.to_dict()
+            if season_only:
+                payload["episodes"] = []
+            payload.update(fields)
+            return payload
 
         try:
             return _schemas.MediaInfo(**fields)
@@ -2840,61 +3787,6 @@ class LunaTVSource(_PluginBase):
             fields.pop("tmdb_id", None)
             fields.pop("classification_facts", None)
             return _schemas.MediaInfo(**fields)
-
-    def _chain_media_info(
-        self,
-        result: CmsResult,
-        association: Optional[Dict[str, Any]] = None,
-        season_only: bool = False,
-    ) -> Any:
-        """构造宿主链路（搜索聚合/识别/订阅/整理）使用的 domain MediaInfo。
-
-        宿主对模块产出的媒体对象统一调用 ``to_dict()`` 序列化，pydantic
-        schema 版 MediaInfo 没有该合同，进入搜索聚合后会触发
-        ``'MediaInfo' object has no attribute 'to_dict'``；此方法返回
-        ``app.sdk.media.MediaInfo``（domain 版），并用子类保留 CMS 详情链接。
-        """
-        chain_class = _build_chain_media_info_class()
-        if chain_class is None:
-            return self._media_info(result, association, season_only=season_only)
-
-        seasons: Dict[int, List[int]] = {}
-        for episode in result.episodes:
-            if episode.season_known:
-                seasons.setdefault(episode.season, []).append(episode.episode)
-
-        if season_only and not seasons:
-            season_start, season_end = result.season_range
-            if season_start > 0 and season_start == season_end:
-                seasons[season_start] = []
-
-        association = association or {}
-        fields: Dict[str, Any] = {
-            "type": self._host_media_type(result.media_type),
-            "title": normalize_media_title(result.title),
-            "year": result.year or None,
-            "media_source": self._host_media_source(),
-            "media_id": f"{result.source_key}:{result.vod_id}",
-            "seasons": {
-                key: [] if season_only else sorted(set(value))
-                for key, value in seasons.items()
-            },
-            "detail_url": result.detail or None,
-        }
-        if association.get("status") == "matched" and association.get("tmdb_id"):
-            try:
-                fields["tmdb_id"] = int(association["tmdb_id"])
-            except (TypeError, ValueError):
-                fields["tmdb_id"] = association["tmdb_id"]
-        for field in ("poster_path", "backdrop_path", "overview", "vote_average", "release_date"):
-            if association.get(field) not in (None, ""):
-                fields[field] = association[field]
-
-        classification_facts = extract_classification_facts(result)
-        if classification_protocol_available() and classification_facts:
-            fields["classification_facts"] = classification_facts
-
-        return chain_class(**fields)
 
     @staticmethod
     def _search_result_seasons(result: CmsResult) -> List[int]:
@@ -2937,6 +3829,7 @@ class LunaTVSource(_PluginBase):
     @classmethod
     def _season_media_cards(cls, results: List[CmsResult]) -> List[CmsResult]:
         """Collapse episode-indexed CMS rows into one non-episode card per season."""
+        results = infer_tv_seasons(results)
         groups: Dict[Tuple[str, str, str, str, int], Dict[str, Any]] = {}
         order: List[Tuple[str, Any]] = []
 
@@ -3000,29 +3893,152 @@ class LunaTVSource(_PluginBase):
                     season_ambiguous=bool(group["season_ambiguous"]),
                     cms_type_name=base.cms_type_name,
                     cms_class_names=base.cms_class_names,
+                    poster_path=base.poster_path,
                 )
             )
         return cards
 
-    def _sdk_media_info(self, result: CmsResult) -> Any:
-        """构造识别链使用的旧式 SDK MediaInfo（与探索 API 的 schema 分开）。"""
-        try:
-            from app.sdk.media import MediaInfo as SdkMediaInfo
+    @staticmethod
+    def _media_release_date_key(
+        result: CmsResult,
+        association: Optional[Dict[str, Any]],
+    ) -> Tuple[int, int, int]:
+        date_text = str(
+            (association or {}).get("release_date")
+            or result.year
+            or ""
+        ).strip()
+        date_match = re.search(
+            r"(?P<year>\d{4})(?:[-/](?P<month>\d{1,2})(?:[-/](?P<day>\d{1,2}))?)?",
+            date_text,
+        )
+        if not date_match:
+            return (0, 0, 0)
+        return (
+            int(date_match.group("year")),
+            int(date_match.group("month") or 0),
+            int(date_match.group("day") or 0),
+        )
 
-            seasons: Dict[int, List[int]] = {}
-            for episode in result.episodes:
-                if episode.season_known:
-                    seasons.setdefault(episode.season, []).append(episode.episode)
-            return SdkMediaInfo(
-                type=self._host_media_type(result.media_type),
-                title=normalize_media_title(result.title),
-                year=result.year or None,
-                media_source=self._host_media_source(),
-                media_id=f"{result.source_key}:{result.vod_id}",
-                seasons={key: sorted(set(value)) for key, value in seasons.items()},
+    def _prepare_sorted_media_cards(
+        self,
+        results: List[CmsResult],
+        media_type: str = "",
+        sort: str = "date_desc",
+    ) -> List[Tuple[CmsResult, Dict[str, Any]]]:
+        """Aggregate season rows first, then prepare and order the cards."""
+        aggregated_results = self._season_media_cards(results)
+        requested_media_type = str(media_type or "").strip().lower()
+        if requested_media_type in {"电影", "movie", "film", "movies"}:
+            requested_media_type = "movie"
+        elif requested_media_type in {"电视剧", "tv", "series", "show", "tvshow"}:
+            requested_media_type = "tv"
+        else:
+            requested_media_type = ""
+
+        cards = []
+        for result in aggregated_results:
+            if requested_media_type and result.media_type != requested_media_type:
+                continue
+            prepared, association = self._prepare_result(result)
+            cards.append(
+                (
+                    prepared,
+                    association,
+                    self._media_release_date_key(prepared, association),
+                )
             )
-        except Exception:
-            return self._media_info(result)
+
+        sort_key = str(sort or "date_desc").strip().lower()
+        if sort_key == "date_asc":
+            cards.sort(
+                key=lambda item: (
+                    item[2] == (0, 0, 0),
+                    item[2],
+                )
+            )
+        elif sort_key == "title_asc":
+            cards.sort(key=lambda item: str(item[0].title or "").casefold())
+        else:
+            cards.sort(
+                key=lambda item: (
+                    item[2] != (0, 0, 0),
+                    item[2],
+                ),
+                reverse=True,
+            )
+        return [(prepared, association) for prepared, association, _ in cards]
+
+    def _prepare_native_media_cards(
+        self,
+        results: List[CmsResult],
+    ) -> List[Tuple[CmsResult, Dict[str, Any]]]:
+        """Prepare native search cards without a blocking TMDB network call.
+
+        MoviePilot invokes plugin media search on its request path. Re-running
+        TMDB recognition for every uncached CMS card can exhaust the host's
+        request timeout even when the CMS search itself has already completed.
+        Reuse an existing association when available; the host can enrich the
+        returned native media identity separately.
+        """
+        cards = []
+        for result in self._season_media_cards(results):
+            cache_key = f"{normalize_search_title(result.title)}|{result.year}|{result.media_type}"
+            with self._tmdb_cache_lock:
+                association = dict(self._tmdb_cache.get(cache_key) or {})
+            cards.append(
+                (
+                    result,
+                    association,
+                    self._media_release_date_key(result, association),
+                )
+            )
+        cards.sort(
+            key=lambda item: (
+                item[2] != (0, 0, 0),
+                item[2],
+            ),
+            reverse=True,
+        )
+        unique_cards = {}
+        for result, association, _ in cards:
+            key = (
+                result.media_type,
+                normalize_media_title(result.title).casefold(),
+                result.year,
+                result.season_range if result.media_type == "tv" else (),
+            )
+            existing = unique_cards.get(key)
+            if existing is None or (
+                not (existing[0].poster_path or existing[1].get("poster_path"))
+                and (result.poster_path or association.get("poster_path"))
+            ):
+                unique_cards[key] = (result, association)
+        return list(unique_cards.values())
+
+    def _sdk_media_info(
+        self,
+        result: CmsResult,
+        association: Optional[Dict[str, Any]] = None,
+        season_only: bool = False,
+    ) -> Any:
+        """构造识别链使用的领域 MediaInfo（与探索 API 的 schema 分开）。
+
+        宿主识别链会直接调用领域对象方法（如 ``set_library_category``），
+        因此原生识别必须返回与 ``app.sdk.media.MediaInfo`` 同源的领域实例；
+        插件 ABI 同时提供 ``MediaInfo`` 与 ``TorrentInfo`` 等 SDK 导出。
+        """
+        fields = self._media_info_fields(result, association, season_only)
+        if _HostMediaInfo is not None:
+            try:
+                info = _HostMediaInfo()
+                info.from_dict(fields)
+                return info
+            except Exception as exc:
+                self._logger.debug("构造识别链 MediaInfo 失败：%s", exc)
+        if season_only:
+            return self._media_info(result, association, season_only=True)
+        return self._media_info(result, association)
 
     @staticmethod
     def _media_type_matches(configured: Any, media_type: str) -> bool:
@@ -3155,216 +4171,7 @@ class LunaTVSource(_PluginBase):
 
         return "", ""
 
-    # ------------------------------------------------------------------
-    # 宿主目录决策 / 宿主媒体事实
-    #
-    # 设计原则：插件不再自己挑目录、也不再自己造媒体事实。
-    #   · 身份交给宿主识别链（返回对象自带完整 tmdb 事实与二级分类）；
-    #   · 目录决策只经过 DirectoryHelper.get_dir(media) 这一个入口；
-    #   · 三条宿主不成立的路（无识别 / 无目录 / 无 media）保留旧行为兜底，
-    #     只降级不放弃，文件永远保留。
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _directory_usable(directory: Any) -> bool:
-        """整理链收到空 library_path 会直接抛 ValueError，先在决策阶段过滤掉。"""
-
-        if directory is None:
-            return False
-        return bool(str(getattr(directory, "library_path", "") or "").strip())
-
-    def _resolve_directory(self, media: Any) -> Any:
-        """把目录决策完全交给宿主，返回可用的 TransferDirectoryConf（或 None）。
-
-        仅使用 ``DirectoryHelper.get_dir(media)``——它是宿主唯一带分类匹配的入口。
-        注意 ``media=None`` 时绝不能调用：``media_match_rank(media=None)`` 对全部
-        目录返回同一档位，会按 priority 命中第一个目录（常见是「动画电影」），
-        属于必然错归，此时一律返回 None 让调用方走兜底。
-        """
-
-        if media is None or _HostDirectoryHelper is None:
-            return None
-        try:
-            helper = _HostDirectoryHelper()
-        except Exception as exc:  # noqa: BLE001 - 宿主不可用不应中断下载
-            self._logger.debug("LunaTV 宿主目录助手不可用：%s", exc)
-            return None
-        # 第一跳按用户配置匹配；第二跳放宽「未启用监控」过滤（比按目录名猜更可靠）。
-        for include_unsorted in (False, True):
-            try:
-                directory = helper.get_dir(media=media, include_unsorted=include_unsorted)
-            except Exception as exc:  # noqa: BLE001
-                self._logger.debug("LunaTV 宿主目录匹配失败：%s", exc)
-                continue
-            if directory is None:
-                continue
-            if not self._directory_usable(directory):
-                self._logger.warning(
-                    "LunaTV 命中目录 %s 未设置媒体库路径，跳过该目录",
-                    getattr(directory, "name", "") or "",
-                )
-                continue
-            if include_unsorted:
-                self._logger.info(
-                    "LunaTV 已把未勾选「监控」的目录 %s 作为整理目标",
-                    getattr(directory, "name", "") or "",
-                )
-            return directory
-        return None
-
-    def _recognize_media(
-        self,
-        title: str,
-        year: str,
-        host_type: Any,
-        media_source: Any,
-        media_id: Optional[str],
-    ) -> Any:
-        """调用宿主识别链，返回带完整 tmdb 事实的 MediaInfo（宿主已自动完成分类）。
-
-        不要在这里自己拼 ``MediaInfo(tmdb_info=...)``：``__post_init__`` 会用
-        ``tmdb_info`` 重投影身份，载荷缺少 ``"id"`` 时 ``media_source``/``media_id``
-        会被清空，随后分类事实构造失败 → 静默落「未分类」。
-        """
-
-        if _HostMediaChain is None:
-            return None
-        meta = None
-        if not media_id:
-            meta = self._host_meta_info(title, year)
-            if meta is None:
-                return None
-        try:
-            return _HostMediaChain().recognize_media(
-                meta=meta,
-                mtype=host_type,
-                media_source=media_source,
-                media_id=media_id,
-                cache=True,
-            )
-        except Exception as exc:  # noqa: BLE001 - 识别失败只降级
-            self._logger.debug("LunaTV 宿主媒体识别失败：%s", exc)
-            return None
-
-    def _host_media_info(self, task: DownloadTask) -> Any:
-        """三级取源拿宿主媒体事实；全部失败返回 None，调用方回退旧行为。
-
-        ① task 已带宿主身份（订阅创建时写入的 ``themoviedb:<id>``，最精确）；
-        ② 标题/年份交给宿主，按**用户自己配置的数据源**识别；
-        ③ 插件自身的 TMDB 关联（老行为，仅当前两级失败才用）。
-        """
-
-        if _HostMediaChain is None:
-            return None
-        host_type = self._host_media_type(task.media_type)
-        source, media_id = self._task_media_identity(task)
-        if media_id and _enum_value(source) != PLUGIN_MEDIA_SOURCE:
-            media = self._recognize_media(
-                getattr(task, "title", ""),
-                getattr(task, "year", ""),
-                host_type,
-                self._host_media_source_value(_enum_value(source)),
-                media_id,
-            )
-            if media is not None:
-                return media
-        media = self._recognize_media(
-            getattr(task, "title", ""), getattr(task, "year", ""), host_type, None, None
-        )
-        if media is not None:
-            return media
-        tmdb_source = self._tmdb_source()
-        if tmdb_source is not None:
-            media = self._recognize_media(
-                getattr(task, "title", ""),
-                getattr(task, "year", ""),
-                host_type,
-                tmdb_source,
-                None,
-            )
-            if media is not None:
-                return media
-        return None
-
-    def _association_media_info(self, media_type: str, association: Any) -> Any:
-        """用订阅/搜索结果已有的 TMDB 关联换取宿主 MediaInfo（识别缓存命中，成本低）。"""
-
-        if not isinstance(association, dict):
-            return None
-        media_id = str(
-            association.get("media_id") or association.get("tmdb_id") or ""
-        ).strip()
-        source = _enum_value(association.get("media_source"))
-        if not media_id or source == PLUGIN_MEDIA_SOURCE:
-            return None
-        return self._recognize_media(
-            "",
-            "",
-            self._host_media_type(media_type),
-            self._host_media_source_value(source),
-            media_id,
-        )
-
-    def _categorized_download_root(self, root: str, media: Any) -> str:
-        """仅当 root 正好是某个配置下载目录的根时才追加分类，否则原样返回。
-
-        宿主语义（``get_download_dir_by_save_path``）：只有「配置根本身」继承自动
-        分类，根目录下的自定义子目录保持调用方路径。这里不自己造路径。
-        """
-
-        root = str(root or "").strip()
-        if (
-            not root
-            or media is None
-            or _HostDirectoryHelper is None
-            or _build_media_download_path is None
-        ):
-            return root
-        try:
-            helper = _HostDirectoryHelper()
-            directory = helper.get_download_dir_by_save_path(media, root)
-            if directory is None:
-                return root
-            return _build_media_download_path(
-                Path(root), directory, media, helper
-            ).as_posix()
-        except Exception as exc:  # noqa: BLE001 - 分类追加失败沿用原路径
-            self._logger.debug("LunaTV 下载目录追加分类失败，沿用原路径：%s", exc)
-            return root
-
-    def _effective_root(
-        self,
-        subscribe: Any = None,
-        media_type: str = "tv",
-        media: Any = None,
-    ) -> str:
-        """解析下载暂存根。
-
-        ``media`` 可选：传了才可能追加二级分类子目录（与片源下载一致）；不传时
-        行为与旧版完全一致，保证其余调用点零回归。
-        """
-
-        explicit = str(self._config.get("download_root") or "").strip()
-        if explicit:
-            return self._categorized_download_root(explicit, media)
-        save_path = str(getattr(subscribe, "save_path", "") or "").strip()
-        if save_path:
-            return self._categorized_download_root(save_path, media)
-        if media is not None:
-            directory = self._resolve_directory(media)
-            download_path = (
-                str(getattr(directory, "download_path", "") or "").strip()
-                if directory is not None
-                else ""
-            )
-            if download_path:
-                return self._categorized_download_root(download_path, media)
-        directory_info = self._system_directory_info(media_type)
-        return str(directory_info.get("download_path") if directory_info else "").strip()
-
-    def _legacy_effective_root(self, subscribe: Any = None, media_type: str = "tv") -> str:
-        """旧下载根解析逻辑，仅在宿主目录决策不可用时使用。"""
-
+    def _effective_root(self, subscribe: Any = None, media_type: str = "tv") -> str:
         explicit = str(self._config.get("download_root") or "").strip()
         if explicit:
             return explicit
@@ -3470,8 +4277,13 @@ class LunaTVSource(_PluginBase):
                         association["candidates"] = candidates
         except Exception as exc:
             self._logger.debug("TMDB 默认关联失败 title=%s: %s", query, exc)
-            association = {"status": "error", "query": query, "message": str(exc)}
-        self._store_tmdb_cache_entry(cache_key, association)
+            association = {
+                "status": "error",
+                "query": query,
+                "message": _safe_error_message(exc, "TMDB 关联失败"),
+            }
+        if association.get("status") != "error":
+            self._store_tmdb_cache_entry(cache_key, association)
         return association
 
     def _store_tmdb_cache_entry(
@@ -3551,6 +4363,9 @@ class LunaTVSource(_PluginBase):
 
     def _result_payload(self, result: CmsResult) -> Dict[str, Any]:
         prepared, association = self._prepare_result(result)
+        association = dict(association)
+        if "message" in association:
+            association["message"] = _safe_error_message(association["message"], "")
         payload = prepared.to_dict()
         payload["normalized_title"] = normalize_media_title(prepared.title)
         payload["search_title"] = normalize_search_title(prepared.title)
@@ -3709,13 +4524,7 @@ class LunaTVSource(_PluginBase):
         return False
 
     def _native_transfer(self, task: DownloadTask, output: str) -> str:
-        """让 MoviePilot 原生整理链接管已下载文件；不可用时保留直写结果。
-
-        与片源下载一致的链路：媒体身份 → 宿主识别链（返回对象自带二级分类）→
-        ``DirectoryHelper.get_dir(media)`` 选目录 → ``do_transfer`` 落盘。
-        插件不再自己挑目录，也不再自己造媒体事实。
-        """
-
+        """让 MoviePilot 原生整理链接管已下载文件；不可用时保留直写结果。"""
         if _HostStorageChain is None or _HostTransferChain is None:
             return "fallback:host-chain-unavailable"
         if task.mode == "strm":
@@ -3724,59 +4533,84 @@ class LunaTVSource(_PluginBase):
             fileitem = _HostStorageChain().get_file_item(storage="local", path=Path(output))
             if not fileitem:
                 return "fallback:file-not-found"
-            media = self._host_media_info(task)
-            directory = self._resolve_directory(media)
-            if directory is None:
-                self._logger.warning(
-                    "LunaTV 未取得宿主目录决策（识别%s），回退旧整理路径 task=%s",
-                    "成功" if media is not None else "失败",
-                    getattr(task, "task_id", ""),
-                )
-                return self._legacy_native_transfer(task, output, fileitem)
-
+            host_media_source, media_id = self._transfer_media_identity(task)
+            directory = self._system_directory_info(task.media_type, task.root)
+            target_path = str((directory or {}).get("library_path") or "").strip()
+            transfer_type = str((directory or {}).get("transfer_type") or "").strip()
+            if not target_path:
+                target_path, inferred_transfer_type = self._auto_library_target(task.media_type, task.root)
+                transfer_type = transfer_type or inferred_transfer_type
+            elif not transfer_type:
+                transfer_type = _AUTO_TRANSFER_TYPE
+            if not target_path:
+                return "fallback:no-library-target"
+            try:
+                if Path(target_path).expanduser().resolve() == Path(task.root).expanduser().resolve():
+                    return "fallback:library-equals-download-root"
+            except OSError:
+                pass
             transfer_chain = _HostTransferChain()
             host_media_type = self._host_media_type(task.media_type)
-            transfer_type = (
-                str(getattr(directory, "transfer_type", "") or "").strip()
-                or _AUTO_TRANSFER_TYPE
-            )
-            # None 表示跟随目录自身的刮削设置；只有插件显式要求才强制开启。
-            scrape = True if _bool(self._config.get("generate_nfo"), False) else None
-            media_source, media_id = self._task_media_identity(task)
+            scrape = _bool(self._config.get("generate_nfo"), False)
             movie_meta = (
-                self._host_meta_info(getattr(task, "title", ""), getattr(task, "year", ""))
+                self._host_meta_info(
+                    getattr(task, "title", ""),
+                    getattr(task, "year", ""),
+                )
                 if task.media_type != "tv"
                 else None
             )
-            if movie_meta is not None and hasattr(movie_meta, "type"):
-                movie_meta.type = host_media_type
-            obtain_images = getattr(transfer_chain, "obtain_images", None)
-            if callable(obtain_images):
-                try:
-                    obtain_images(mediainfo=media)
-                except Exception as exc:  # noqa: BLE001 - 仅影响海报，不影响整理
-                    self._logger.debug("LunaTV 获取媒体图片失败：%s", exc)
-            state, message = transfer_chain.do_transfer(
-                fileitem=fileitem,
-                meta=movie_meta,
-                mediainfo=media,
-                mtype=host_media_type,
-                media_source=self._host_media_source_value(media_source),
-                media_id=media_id,
-                # ★ 显式给出目录：宿主不再自算目标，彻底绕开 src_path 收窄导致的拒整理
-                target_directory=directory,
-                # 跟随 directory.library_storage（网盘场景才通用）
-                target_storage=None,
-                # ★ 必须为 None：非空会走「手动指定路径」分支并平铺，不追加分类子目录
-                target_path=None,
-                transfer_type=transfer_type,
-                scrape=scrape,
-                season=task.season if task.media_type == "tv" else None,
-                force=False,
-                background=False,
-                manual=True,
-                sync_extra_files=True,
-            )
+            direct_transfer = getattr(transfer_chain, "do_transfer", None)
+            transfer_kwargs: Dict[str, Any] = {
+                "fileitem": fileitem,
+                "target_storage": "local",
+                "target_path": Path(target_path),
+                "transfer_type": transfer_type,
+                "media_source": host_media_source or None,
+                "media_id": media_id or None,
+                "mtype": host_media_type,
+                "season": task.season if task.media_type == "tv" else None,
+                "force": False,
+                "background": False,
+                # Automatic (non-manual) semantics are mandatory here.  The
+                # manual entrypoint skips the host's history gate whenever any
+                # record matches the source path, so a freshly downloaded
+                # release that replaces an older file at the same path is
+                # rejected as "已整理过" and never reaches the library.  The
+                # automatic entrypoint compares the file fingerprint (size /
+                # modify time / fileid) and lets a changed version through to
+                # the host's overwrite handling.
+                "manual": False,
+                "scrape": scrape,
+            }
+            if callable(direct_transfer):
+                if movie_meta is not None:
+                    # MoviePilot's generic entrypoint reparses the source path.
+                    # Some host/parser combinations synthesize S01/E01 for an
+                    # otherwise season-free movie and therefore select the TV
+                    # rename template.  Supply authoritative movie metadata so
+                    # only TV tasks can carry season/episode information into
+                    # the library layout.
+                    if hasattr(movie_meta, "type"):
+                        movie_meta.type = host_media_type
+                    for field_name in (
+                        "begin_season",
+                        "end_season",
+                        "total_season",
+                        "begin_episode",
+                        "end_episode",
+                        "total_episode",
+                    ):
+                        if hasattr(movie_meta, field_name):
+                            setattr(movie_meta, field_name, None)
+                    transfer_kwargs["meta"] = movie_meta
+                    transfer_kwargs["sync_extra_files"] = True
+                state, message = direct_transfer(**transfer_kwargs)
+            else:
+                # Older hosts only expose the manual entrypoint.
+                for unsupported in ("meta", "manual", "sync_extra_files"):
+                    transfer_kwargs.pop(unsupported, None)
+                state, message = transfer_chain.manual_transfer(**transfer_kwargs)
             if state:
                 if transfer_type.casefold() == "move":
                     source_path = Path(output)
@@ -3786,117 +4620,160 @@ class LunaTVSource(_PluginBase):
                         time.sleep(0.05)
                     if source_path.exists():
                         return "fallback:move-source-still-exists"
-                self._apply_task_classification(
-                    task, self._media_classification_snapshot(media)
-                )
+                if task.media_type == "movie" and _bool(
+                    self._config.get("generate_nfo"), False
+                ):
+                    # 宿主刮削器不写 <set>，绿联合集页会一直是空的；整理
+                    # 成功后异步补写电影 NFO，不阻塞下载队列。
+                    self._schedule_movie_collection_enrichment(task, output)
                 return "moviepilot"
             self._logger.warning("MoviePilot 原生整理未完成，保留直写文件：%s", message)
-            return f"fallback:{message}"
+            return f"fallback:{_safe_error_message(message, '整理未完成')}"
         except Exception as exc:
             self._logger.warning("MoviePilot 原生整理失败，保留直写文件：%s", exc)
-            return f"fallback:{exc}"
+            return f"fallback:{_safe_error_message(exc, '整理失败')}"
 
-    def _legacy_native_transfer(
-        self, task: DownloadTask, output: str, fileitem: Any
-    ) -> str:
-        """旧整理路径：按媒体类型取第一个同类型媒体库目录，并以 target_path 传入。
+    _COLLECTION_NFO_ATTEMPTS = 12
+    _COLLECTION_NFO_INTERVAL_SECONDS = 5.0
+    _MOVIE_COLLECTION_CACHE_MAX = 200
 
-        只在宿主无法给出可用目录（识别失败 / 未配置目录 / 目录缺媒体库路径）时使用，
-        保证整理不中断、文件不丢失。
+    def _schedule_movie_collection_enrichment(
+        self, task: DownloadTask, output: str
+    ) -> None:
+        """整理成功后把 TMDB 合集补写进电影 NFO，供绿联/Emby 合集页分组。"""
+        key = str(output or "")
+        if not key:
+            return
+        with self._collection_enrich_lock:
+            if key in self._collection_enrich_running:
+                return
+            self._collection_enrich_running.add(key)
+
+        def runner() -> None:
+            try:
+                self._enrich_movie_collection(task, output)
+            except Exception as exc:  # pragma: no cover - defensive
+                self._logger.debug("电影合集 NFO 补写失败：%s", exc)
+            finally:
+                with self._collection_enrich_lock:
+                    self._collection_enrich_running.discard(key)
+
+        try:
+            threading.Thread(
+                target=runner,
+                name="lunatvsource-collection-nfo",
+                daemon=True,
+            ).start()
+        except Exception:
+            with self._collection_enrich_lock:
+                self._collection_enrich_running.discard(key)
+
+    def _enrich_movie_collection(self, task: DownloadTask, output: str) -> None:
+        nfo_path: Optional[Path] = None
+        for attempt in range(self._COLLECTION_NFO_ATTEMPTS):
+            if attempt:
+                time.sleep(self._COLLECTION_NFO_INTERVAL_SECONDS)
+            try:
+                dest = self._transfer_dest_path(output)
+            except _TransferHistoryUnavailable as exc:
+                self._logger.debug("整理历史不可用，跳过合集补写：%s", exc)
+                return
+            if dest is None:
+                # 宿主刮削由整理事件异步执行，目标文件和历史记录都可能晚于
+                # 本次返回落盘；有界重试后放弃，等待下次整理同片时再补。
+                continue
+            candidate = dest.with_name(f"{dest.stem}.nfo")
+            if nfo_write_complete(candidate):
+                nfo_path = candidate
+                break
+        if nfo_path is None:
+            return
+        name, tmdb_id = self._movie_collection_info(task)
+        if not name:
+            return
+        if inject_nfo_movie_set(nfo_path, name, tmdb_id):
+            self._logger.info(
+                "已补写电影合集 NFO：%s -> %s", nfo_path.name, name
+            )
+
+    def _transfer_dest_path(self, output: str) -> Optional[Path]:
+        """从宿主整理历史回查源文件对应的媒体库目标文件。"""
+        try:
+            from app.db.oper.transferhistory import TransferHistoryOper
+        except Exception as exc:
+            raise _TransferHistoryUnavailable(str(exc)) from exc
+        oper = TransferHistoryOper()
+        try:
+            lookup = getattr(oper, "get_success_by_src", None)
+            if callable(lookup):
+                history = lookup(str(output), "local")
+            else:
+                # 早期 V3 只有基础查询；status 为 False 才代表整理失败。
+                history = oper.get_by_src(str(output), "local")
+                if history is not None and getattr(history, "status", True) is False:
+                    history = None
+        except Exception as exc:
+            self._logger.debug("读取整理历史失败，跳过合集补写：%s", exc)
+            return None
+        dest = str(getattr(history, "dest", "") or "").strip()
+        return _video_file_path(dest)
+
+    def _movie_collection_info(self, task: DownloadTask) -> Tuple[str, Optional[int]]:
+        """查询电影所属 TMDB 合集，返回 ``(合集名, 合集 ID)``。"""
+        title = normalize_search_title(str(getattr(task, "title", "") or ""))
+        year = str(getattr(task, "year", "") or "")
+        if not title:
+            return "", None
+        cache_key = f"{title}|{year}"
+        with self._collection_enrich_lock:
+            cached = self._movie_collection_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        collection: Tuple[str, Optional[int]] = ("", None)
+        if _HostMediaChain is not None and _HostMetaInfo is not None:
+            try:
+                media = _HostMediaChain().recognize_media(
+                    meta=self._host_meta_info(title, year),
+                    mtype=self._host_media_type("movie"),
+                    media_source=self._tmdb_source(),
+                    cache=True,
+                )
+                belongs = (getattr(media, "tmdb_info", None) or {}).get(
+                    "belongs_to_collection"
+                ) or {}
+                name = str(belongs.get("name") or "").strip()
+                belongs_id = belongs.get("id")
+                if name and belongs_id:
+                    collection = (name, int(belongs_id))
+            except Exception as exc:
+                self._logger.debug("TMDB 合集查询失败 title=%s: %s", title, exc)
+        with self._collection_enrich_lock:
+            # 空结果不缓存：单次 TMDB 失败不应让该电影永久丢失合集补写机会；
+            # 宿主 recognize_media 自带 cache=True，重复查询不会放大请求量。
+            if collection != ("", None):
+                self._movie_collection_cache[cache_key] = collection
+            overflow = len(self._movie_collection_cache) - self._MOVIE_COLLECTION_CACHE_MAX
+            for stale in list(self._movie_collection_cache)[: max(0, overflow)]:
+                self._movie_collection_cache.pop(stale, None)
+        return collection
+
+    def _discard_superseded_task(self, queue: Any, task: DownloadTask) -> int:
+        """Drop queued rows for an episode the host library already holds.
+
+        Only an older refresh can leave such a row behind: one that resolved the
+        episode from a source with a finished download while the host download
+        history had not recorded the episode yet.
         """
 
-        media_source, media_id = self._task_media_identity(task)
-        directory = self._system_directory_info(task.media_type, task.root)
-        target_path = str((directory or {}).get("library_path") or "").strip()
-        transfer_type = str((directory or {}).get("transfer_type") or "").strip()
-        if not target_path:
-            target_path, inferred_transfer_type = self._auto_library_target(
-                task.media_type, task.root
-            )
-            transfer_type = transfer_type or inferred_transfer_type
-        elif not transfer_type:
-            transfer_type = _AUTO_TRANSFER_TYPE
-        if not target_path:
-            return "fallback:no-library-target"
+        discard = getattr(queue, "discard_pending_superseded", None)
+        media_episode_key = str(getattr(task, "media_episode_key", "") or "")
+        if not callable(discard) or not media_episode_key:
+            return 0
         try:
-            if Path(target_path).expanduser().resolve() == Path(task.root).expanduser().resolve():
-                return "fallback:library-equals-download-root"
-        except OSError:
-            pass
-        transfer_chain = _HostTransferChain()
-        host_media_source = self._host_media_source_value(media_source)
-        host_media_type = self._host_media_type(task.media_type)
-        scrape = _bool(self._config.get("generate_nfo"), False)
-        movie_meta = (
-            self._host_meta_info(
-                getattr(task, "title", ""),
-                getattr(task, "year", ""),
-            )
-            if task.media_type != "tv"
-            else None
-        )
-        direct_transfer = getattr(transfer_chain, "do_transfer", None)
-        if movie_meta is not None and callable(direct_transfer) and transfer_type:
-            # MoviePilot's generic manual entrypoint reparses the source
-            # path.  Some host/parser combinations synthesize S01/E01 for
-            # an otherwise season-free movie and therefore select the TV
-            # rename template.  Supply authoritative movie metadata to
-            # the stable transfer entrypoint so only TV tasks can carry
-            # season/episode information into the library layout.
-            if hasattr(movie_meta, "type"):
-                movie_meta.type = host_media_type
-            for field_name in (
-                "begin_season",
-                "end_season",
-                "total_season",
-                "begin_episode",
-                "end_episode",
-                "total_episode",
-            ):
-                if hasattr(movie_meta, field_name):
-                    setattr(movie_meta, field_name, None)
-            state, message = direct_transfer(
-                fileitem=fileitem,
-                meta=movie_meta,
-                target_storage="local",
-                target_path=Path(target_path),
-                transfer_type=transfer_type,
-                media_source=host_media_source,
-                media_id=media_id,
-                mtype=host_media_type,
-                season=None,
-                force=False,
-                background=False,
-                manual=True,
-                scrape=scrape,
-                sync_extra_files=True,
-            )
-        else:
-            state, message = transfer_chain.manual_transfer(
-                fileitem=fileitem,
-                target_storage="local",
-                target_path=Path(target_path),
-                transfer_type=transfer_type,
-                media_source=host_media_source,
-                media_id=media_id,
-                mtype=host_media_type,
-                season=task.season if task.media_type == "tv" else None,
-                force=False,
-                background=False,
-                scrape=scrape,
-            )
-        if state:
-            if transfer_type.casefold() == "move":
-                source_path = Path(output)
-                for _ in range(20):
-                    if not source_path.exists():
-                        break
-                    time.sleep(0.05)
-                if source_path.exists():
-                    return "fallback:move-source-still-exists"
-            return "moviepilot"
-        self._logger.warning("MoviePilot 原生整理未完成，保留直写文件：%s", message)
-        return f"fallback:{message}"
+            return int(discard(media_episode_key) or 0)
+        except Exception as exc:  # pragma: no cover - defensive
+            self._logger.debug("清理重复排队任务失败：%s", exc)
+            return 0
 
     def _record_native_history(self, task: DownloadTask, output: str) -> None:
         """把成功文件写入 MoviePilot 下载历史，供订阅详情读取。数据库不可用时不影响下载。"""
@@ -3959,31 +4836,73 @@ class LunaTVSource(_PluginBase):
                 _active(item) and str(_field(item, "fullpath", "")) == output_path
                 for item in existing_files
             )
-            path_has_active_file = bool(existing_path_file and _active(existing_path_file))
-            path_hash = str(_field(existing_path_file, "download_hash", "") or "")
-            if path_has_active_file and path_hash != download_hash:
+
+            # 宿主删除下载历史时只删历史行，不会级联清理 downloadfiles；
+            # 残留的孤儿文件行会长期占用同一个输出路径，让重新下载后的历史
+            # 写入被误判成“路径已被其他任务记录”。这里先识别并回收这类无主行。
+            active_path_rows: List[Any] = []
+            get_files_by_fullpath = getattr(downloadhis, "get_files_by_fullpath", None)
+            if callable(get_files_by_fullpath):
+                try:
+                    active_path_rows = [
+                        row
+                        for row in (get_files_by_fullpath(output_path) or [])
+                        if _active(row)
+                    ]
+                except Exception as exc:
+                    self._logger.debug("读取 MoviePilot 下载历史文件行失败：%s", exc)
+            if not active_path_rows and existing_path_file and _active(existing_path_file):
+                active_path_rows = [existing_path_file]
+
+            orphan_path_rows: List[Any] = []
+            for row in active_path_rows:
+                row_hash = str(_field(row, "download_hash", "") or "")
+                if not row_hash or row_hash == download_hash:
+                    continue
+                row_history = get_by_hash(row_hash)
+                if row_history is None:
+                    orphan_path_rows.append(row)
+                    continue
                 # A refresh creates a new in-memory task id.  If the existing
                 # path already belongs to this same native media identity, it
                 # is an idempotent backfill/retry rather than a collision.
-                existing_path_history = get_by_hash(path_hash) if path_hash else None
-                if existing_path_history:
-                    existing_source = _coerce_media_identity_source(
-                        _field(existing_path_history, "media_source", "")
+                existing_source = _coerce_media_identity_source(
+                    _field(row_history, "media_source", "")
+                )
+                existing_media_id = str(
+                    _field(row_history, "media_id", "") or ""
+                ).strip()
+                if existing_source == media_source and existing_media_id == media_id:
+                    self._logger.debug(
+                        "MoviePilot 下载历史已记录本地文件，跳过重复写入：%s",
+                        output_path,
                     )
-                    existing_media_id = str(
-                        _field(existing_path_history, "media_id", "") or ""
-                    ).strip()
-                    if existing_source == media_source and existing_media_id == media_id:
-                        self._logger.debug(
-                            "MoviePilot 下载历史已记录本地文件，跳过重复写入：%s",
-                            output_path,
-                        )
-                        return
+                    return
                 self._logger.warning(
                     "MoviePilot 下载历史文件路径已被其他任务记录，跳过重复写入：%s",
                     output_path,
                 )
                 return
+
+            reclaimed_orphan_rows = False
+            if orphan_path_rows:
+                reclaim_orphan_rows = getattr(
+                    downloadhis, "delete_file_by_fullpath", None
+                )
+                if callable(reclaim_orphan_rows):
+                    try:
+                        reclaim_orphan_rows(output_path)
+                    except Exception as exc:
+                        self._logger.debug(
+                            "MoviePilot 下载历史无主文件记录暂未回收：%s", exc
+                        )
+                    else:
+                        reclaimed_orphan_rows = True
+                        self._logger.info(
+                            "MoviePilot 下载历史无主文件记录已回收，重新写入：%s",
+                            output_path,
+                        )
+            path_has_active_file = bool(orphan_path_rows) and not reclaimed_orphan_rows
 
             if not existing_history:
                 add_history(
@@ -4052,7 +4971,7 @@ class LunaTVSource(_PluginBase):
             "started_at": started_at,
             "finished_at": time.time(),
             "success": bool(success),
-            "error": str(error or "")[:240],
+            "error": _safe_error_message(error, ""),
         }
         entry.update(details or {})
         with self._followup_status_lock:
@@ -4315,7 +5234,10 @@ class LunaTVSource(_PluginBase):
                 )
                 all_succeeded = False
                 continue
-            if result is False:
+            if result is False or (
+                _enum_value(getattr(service, "type", "")) == "ugreen"
+                and result is not True
+            ):
                 self._logger.warning("媒体服务器 %s 未接受媒体库刷新请求", name)
                 all_succeeded = False
                 continue
@@ -4799,7 +5721,7 @@ class LunaTVSource(_PluginBase):
                 "media_server_sync",
                 started_at=started_at,
                 success=False,
-                error=f"启动媒体服务器同步失败：{exc}",
+                error=_safe_error_message(exc, "启动媒体服务器同步失败"),
                 details={
                     "media_server_synced": False,
                     "media_server_refresh_requested": False,
@@ -4843,9 +5765,11 @@ class LunaTVSource(_PluginBase):
             check_total = len(self._source_health_run_keys)
             checked = len(self._source_health_completed_keys)
         return {
-            "interval_minutes": int(
-                self._config.get("source_check_minutes")
-                or DEFAULT_SOURCE_CHECK_MINUTES
+            "interval_minutes": _bounded_int(
+                self._config.get("source_check_minutes"),
+                DEFAULT_SOURCE_CHECK_MINUTES,
+                MIN_SOURCE_CHECK_MINUTES,
+                MAX_SOURCE_CHECK_MINUTES,
             ),
             "running": running,
             "last_error": last_error,
@@ -4854,7 +5778,7 @@ class LunaTVSource(_PluginBase):
             "checked": checked,
             "pending": max(0, check_total - checked),
             "last_checked": max(
-                (float(item.get("last_checked") or 0) for item in payloads),
+                (_safe_float(item.get("last_checked")) for item in payloads),
                 default=0.0,
             ),
             "total": len(payloads),
@@ -4871,11 +5795,13 @@ class LunaTVSource(_PluginBase):
             ),
         }
 
-    def api_status(self) -> Dict[str, Any]:
+    def api_status(self) -> Any:
+        download_proxy = self._effective_download_proxy()
         queue = self._queue or DownloadQueue(
             lambda _key, default=None: default,
             lambda *_: None,
             self._notify,
+            download_proxy=download_proxy,
         )
         directories = self._system_directory_infos()
         configured_root = str(self._config.get("download_root") or "").strip()
@@ -4884,7 +5810,11 @@ class LunaTVSource(_PluginBase):
             media_server_sync_running = self._media_sync_running
         with self._followup_status_lock:
             followup_status = {
-                key: dict(value) for key, value in self._followup_status.items()
+                key: {
+                    **dict(value),
+                    "error": _safe_error_message(value.get("error"), ""),
+                }
+                for key, value in self._followup_status.items()
             }
             current_refresh_generation = self._followup_generations.get(
                 "subscription_refresh", 0
@@ -4898,10 +5828,11 @@ class LunaTVSource(_PluginBase):
         followup_status.setdefault("media_server_sync", {})["running"] = (
             media_server_sync_running
         )
-        return {
-            "success": True,
-            "data": {
+        return _api_response(
+            success=True,
+            data={
                 "enabled": self._enabled,
+                "debug_mode": self._debug_mode,
                 "queue": queue.summary(),
                 "download_settings": {
                     "max_concurrent_tasks": self._config.get(
@@ -4912,11 +5843,20 @@ class LunaTVSource(_PluginBase):
                         "segment_thread_count",
                         DEFAULT_SEGMENT_THREAD_COUNT,
                     ),
+                    "proxy_enabled": bool(download_proxy),
+                    "proxy_endpoint": (
+                        parse_proxy_url(download_proxy).redacted
+                        if download_proxy
+                        else ""
+                    ),
                 },
                 "engine": queue.engine_status(),
                 "subscription": {
-                    "refresh_minutes": max(
-                        5, int(self._config.get("poll_minutes") or 30)
+                    "refresh_minutes": _bounded_int(
+                        self._config.get("poll_minutes"),
+                        DEFAULT_POLL_MINUTES,
+                        MIN_POLL_MINUTES,
+                        MAX_POLL_MINUTES,
                     ),
                 },
                 "ai": (self._ai or AiTitleNormalizer(False)).status(),
@@ -4928,61 +5868,112 @@ class LunaTVSource(_PluginBase):
                     "auto_roots": directories,
                     "source": "插件设置" if configured_root else ("MoviePilot 目录设置" if directories else "未配置"),
                 },
+                "host_controls": {
+                    "directories": "MoviePilot",
+                    "ai": "MoviePilot",
+                    "tmdb_association": "MoviePilot",
+                    "recognition": "MoviePilot",
+                },
+                # Retain the boolean for older workbenches; association is no
+                # longer an independently configurable plugin feature.
                 "tmdb_association": True,
                 "source_config": {
                     "origin": self._source_config_origin,
-                    "error": self._source_config_error,
+                    "error": _safe_error_message(self._source_config_error, ""),
                 },
                 "source_health": source_health,
+                "ad_filter": self._ad_scan_payload()["summary"],
             },
-        }
+        )
 
-    def api_sources(self) -> Dict[str, Any]:
+    def api_ad_filter(self) -> Any:
+        return _api_response(success=True, data=self._ad_scan_payload())
+
+    def api_ad_filter_clear(self) -> Any:
+        with self._ad_scan_lock:
+            self._ad_scan_events.clear()
+            try:
+                self.save_data(AD_SCAN_EVENTS_KEY, [])
+            except Exception as exc:
+                self._logger.warning("清空 LunaTV HLS 广告扫描记录失败：%s", exc)
+                return _api_response(
+                    success=False,
+                    message="清空广告扫描记录失败",
+                    data={},
+                )
+        self._logger.info("LunaTV HLS 广告扫描记录已清空")
+        return _api_response(success=True, data=self._ad_scan_payload())
+
+    def api_debug(self, payload: Optional[Dict[str, Any]] = None) -> Any:
+        enabled = _bool((payload or {}).get("enabled"), self._debug_mode)
+        self._config["debug_mode"] = enabled
+        self._debug_mode = enabled
+        self._configure_debug_logging()
+        try:
+            # Keep the quick switch persistent without re-writing legacy or
+            # unknown keys that may still exist in an older saved config.
+            self.update_config({"debug_mode": enabled})
+        except Exception as exc:
+            self._logger.warning("保存 LunaTV 调试模式失败：%s", exc)
+            return _api_response(
+                success=False,
+                message="调试模式已切换，但保存失败",
+                data={"debug_mode": enabled},
+            )
+        self._logger.info("LunaTV 调试模式已%s", "开启" if enabled else "关闭")
+        return _api_response(success=True, data={"debug_mode": enabled})
+
+    def api_sources(self) -> Any:
         try:
             sources = self._cached_source_catalog()
-            return {
-                "success": True,
-                "data": [self._source_payload(source) for source in sources],
-            }
+            return _api_response(
+                success=True,
+                data=[self._source_payload(source) for source in sources],
+            )
         except Exception as exc:
-            return {"success": False, "message": f"读取 LunaTV 配置失败：{exc}", "data": []}
+            self._logger.warning("读取 LunaTV 配置失败：%s", exc)
+            return _api_response(
+                success=False,
+                message="读取 LunaTV 配置失败",
+                data=[],
+            )
 
     def api_source_refresh(
         self, payload: Optional[Dict[str, Any]] = None
-    ) -> Dict[str, Any]:
+    ) -> Any:
         if not self._enabled:
-            return {
-                "success": False,
-                "message": "请先启用 LunaTV 插件",
-                "data": {"started": False, "running": False},
-            }
+            return _api_response(
+                success=False,
+                message="请先启用 LunaTV 插件",
+                data={"started": False, "running": False},
+            )
         source_key = str((payload or {}).get("source_key") or "").strip().lower()
         started = self._start_source_health_refresh(source_key)
         with self._source_health_lock:
             running = self._source_health_running
         if not started and not running:
-            return {
-                "success": False,
-                "message": "来源健康检查启动失败",
-                "data": {"started": False, "running": False},
-            }
-        return {
-            "success": True,
-            "message": "来源健康检查已启动" if started else "来源健康检查正在运行",
-            "data": {"started": started, "running": running},
-        }
+            return _api_response(
+                success=False,
+                message="来源健康检查启动失败",
+                data={"started": False, "running": False},
+            )
+        return _api_response(
+            success=True,
+            message="来源健康检查已启动" if started else "来源健康检查正在运行",
+            data={"started": started, "running": running},
+        )
 
     def api_source_state(
         self, payload: Optional[Dict[str, Any]] = None
-    ) -> Dict[str, Any]:
+    ) -> Any:
         payload = payload or {}
         source_key = str(payload.get("source_key") or "").strip().lower()
         if not source_key or "enabled" not in payload:
-            return {
-                "success": False,
-                "message": "请提供来源标识和启用状态",
-                "data": {},
-            }
+            return _api_response(
+                success=False,
+                message="请提供来源标识和启用状态",
+                data={},
+            )
         source = next(
             (
                 item
@@ -4992,7 +5983,7 @@ class LunaTVSource(_PluginBase):
             None,
         )
         if source is None:
-            return {"success": False, "message": "来源不存在", "data": {}}
+            return _api_response(success=False, message="来源不存在", data={})
         enabled = _bool(payload.get("enabled"), False)
         with self._source_health_lock:
             record = dict(self._source_health.get(source_key) or {})
@@ -5000,9 +5991,9 @@ class LunaTVSource(_PluginBase):
                 record = {}
             manual_disabled = not enabled
             generation = self._source_health_generation(record)
-            if bool(record.get("manual_disabled")) != manual_disabled:
+            if _bool(record.get("manual_disabled")) != manual_disabled:
                 generation += 1
-            if enabled and bool(record.get("manual_disabled")):
+            if enabled and _bool(record.get("manual_disabled")):
                 record.update(
                     {
                         "health_status": "unchecked",
@@ -5021,11 +6012,12 @@ class LunaTVSource(_PluginBase):
             try:
                 self._persist_source_health_locked({source_key: record})
             except Exception as exc:
-                return {
-                    "success": False,
-                    "message": f"保存来源状态失败：{self._source_health_error(exc)}",
-                    "data": {},
-                }
+                self._logger.warning("保存来源状态失败：%s", exc)
+                return _api_response(
+                    success=False,
+                    message="保存来源状态失败",
+                    data={},
+                )
         started = self._start_source_health_refresh(source_key) if enabled else False
         if not enabled:
             message = "来源已永久禁用"
@@ -5035,20 +6027,24 @@ class LunaTVSource(_PluginBase):
             message = "来源状态已保存；插件启用后将自动检查"
         else:
             message = "来源状态已保存，但检查未能启动"
-        return {
-            "success": True,
-            "message": message,
-            "data": {
+        return _api_response(
+            success=True,
+            message=message,
+            data={
                 "source": self._source_payload(source),
                 "check_started": started,
             },
-        }
+        )
 
-    def api_search(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def api_search(self, payload: Optional[Dict[str, Any]] = None) -> Any:
         payload = payload or {}
         query = str(payload.get("query") or payload.get("title") or "").strip()
         if not query:
-            return {"success": False, "message": "请输入电影或剧集名称", "data": []}
+            return _api_response(
+                success=False,
+                message="请输入电影或剧集名称",
+                data=[],
+            )
         try:
             search_query, _ = (self._ai or AiTitleNormalizer(False)).normalize(
                 query,
@@ -5062,6 +6058,7 @@ class LunaTVSource(_PluginBase):
                         search_query,
                         stop_after_first_source=True,
                         expand_tv_episode_rows=True,
+                        include_posters=True,
                     ),
                     client,
                 )
@@ -5072,7 +6069,11 @@ class LunaTVSource(_PluginBase):
                 if result.media_type == "tv":
                     seasons = sorted(
                         {
-                    int(episode.season if episode.season is not None else 1)
+                            int(
+                                episode.season
+                                if episode.season is not None
+                                else 1
+                            )
                             for episode in result.episodes
                             if episode.season_known
                         }
@@ -5082,28 +6083,36 @@ class LunaTVSource(_PluginBase):
                             f"{normalize_media_title(result.title)} · 第{seasons[0]}季"
                         )
                 data.append(item)
-            return {"success": True, "data": data}
+            return _api_response(success=True, data=data)
         except Exception as exc:
             self._logger.warning("LunaTV search failed: %s", exc)
-            return {"success": False, "message": f"搜索失败：{exc}", "data": []}
+            return _api_response(
+                success=False,
+                message="搜索失败，请稍后重试",
+                data=[],
+            )
 
-    def api_tmdb_search(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def api_tmdb_search(self, payload: Optional[Dict[str, Any]] = None) -> Any:
         """Search selectable TMDB candidates for a normalized CMS title."""
 
         payload = payload or {}
         query = normalize_search_title(str(payload.get("query") or payload.get("title") or "").strip())
         if not query:
-            return {"success": False, "message": "缺少搜索名称", "data": []}
+            return _api_response(success=False, message="缺少搜索名称", data=[])
         try:
             candidates = self._search_tmdb_candidates(
                 query,
                 str(payload.get("year") or ""),
                 str(payload.get("media_type") or ""),
             )
-            return {"success": True, "data": candidates}
+            return _api_response(success=True, data=candidates)
         except Exception as exc:
             self._logger.warning("LunaTV TMDB candidate search failed: %s", exc)
-            return {"success": False, "message": f"TMDB 搜索失败：{exc}", "data": []}
+            return _api_response(
+                success=False,
+                message="TMDB 搜索失败，请稍后重试",
+                data=[],
+            )
 
     def api_discover(
         self,
@@ -5112,12 +6121,14 @@ class LunaTVSource(_PluginBase):
         title: str = "",
         page: int = 1,
         count: int = 30,
-    ) -> Dict[str, Any]:
+        media_type: str = "",
+        sort: str = "date_desc",
+    ) -> Any:
         """V3 探索数据源接口，返回宿主统一 MediaInfo，而非插件自定义播放器。"""
         del page
         query = str(keyword or query or title or "").strip()
         if not query:
-            return {"success": True, "data": []}
+            return _api_response(success=True, data=[])
         try:
             search_query, _ = (self._ai or AiTitleNormalizer(False)).normalize(query)
             client = self._client()
@@ -5126,27 +6137,36 @@ class LunaTVSource(_PluginBase):
                     search_query,
                     limit=max(1, min(int(count or 30), 50)),
                     stop_after_first_source=True,
+                    expand_tv_episode_rows=True,
                     # 探索页只展示元数据；播放地址在原生资源搜索/下载时再读取。
                     # 避免列表结果缺少 vod_play_url 时逐条请求详情，导致界面长时间骨架屏。
                     enrich=False,
+                    include_posters=True,
                 ),
                 client,
             )
             data = []
-            for result in self._season_media_cards(results):
-                prepared, association = self._prepare_result(result)
+            for prepared, association in self._prepare_sorted_media_cards(
+                results,
+                media_type=media_type,
+                sort=sort,
+            ):
                 if prepared.media_type == "tv":
                     data.append(self._media_info(prepared, association, season_only=True))
                 else:
                     data.append(self._media_info(prepared, association))
-            return {"success": True, "data": data}
+            return _api_response(success=True, data=data)
         except Exception as exc:
             self._logger.warning("LunaTV discover failed: %s", exc)
-            return {"success": False, "message": f"探索失败：{exc}", "data": []}
+            return _api_response(
+                success=False,
+                message="探索失败，请稍后重试",
+                data=[],
+            )
 
-    def api_tasks(self) -> Dict[str, Any]:
+    def api_tasks(self) -> Any:
         if self._queue is None:
-            return {"success": True, "data": []}
+            return _api_response(success=True, data=[])
         raw_tasks = self._queue.list_tasks()
         self._sweep_download_metrics(raw_tasks)
         tasks: List[Dict[str, Any]] = []
@@ -5155,13 +6175,13 @@ class LunaTVSource(_PluginBase):
                 tasks.append(DownloadTask(**raw_task).public_dict())
             except (TypeError, ValueError):
                 continue
-        return {"success": True, "data": tasks}
+        return _api_response(success=True, data=tasks)
 
-    def api_download(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def api_download(self, payload: Optional[Dict[str, Any]] = None) -> Any:
         payload = payload or {}
         queue = self._queue
         if queue is None:
-            return {"success": False, "message": "插件尚未初始化", "data": {}}
+            return _api_response(success=False, message="插件尚未初始化", data={})
         content = payload.get("content") or payload.get("enclosure")
         raw_episodes = payload.get("episodes")
         has_episodes = isinstance(raw_episodes, list) and bool(raw_episodes)
@@ -5170,14 +6190,18 @@ class LunaTVSource(_PluginBase):
                 self._decode_resource_token(content) if content else dict(payload)
             )
             if resource_payload is None:
-                return {
-                    "success": False,
-                    "message": "无效的 LunaTV 资源令牌",
-                    "data": {"task_id": None},
-                }
+                return _api_response(
+                    success=False,
+                    message="无效的 LunaTV 资源令牌",
+                    data={"task_id": None},
+                )
             resource_episodes = resource_payload.get("episodes")
             if isinstance(resource_episodes, list) and not resource_episodes:
                 resource_payload.pop("episodes", None)
+                content = None
+            request_classification = payload.get("classification")
+            if isinstance(request_classification, dict):
+                resource_payload["classification"] = dict(request_classification)
                 content = None
             if not content:
                 content = self._resource_token(resource_payload)
@@ -5186,47 +6210,70 @@ class LunaTVSource(_PluginBase):
             )
             root = self._effective_root(media_type=media_type)
             if not root:
-                return {
-                    "success": False,
-                    "message": "未找到下载目录，请先配置插件目录或 MoviePilot 目录设置",
-                    "data": {"task_id": None},
-                }
+                return _api_response(
+                    success=False,
+                    message="未找到下载目录，请先配置插件目录或 MoviePilot 目录设置",
+                    data={"task_id": None},
+                )
             native_result = self.download(content, Path(root))
             if native_result is None:
-                return {
-                    "success": False,
-                    "message": "无效的 LunaTV 资源令牌",
-                    "data": {"task_id": None},
-                }
+                return _api_response(
+                    success=False,
+                    message="无效的 LunaTV 资源令牌",
+                    data={"task_id": None},
+                )
             _, task_id, _, message = native_result
-            return {
-                "success": bool(task_id),
-                "message": message,
-                "data": {"task_id": task_id},
-            }
+            return _api_response(
+                success=bool(task_id),
+                message=message,
+                data={"task_id": task_id},
+            )
         episode_payload = payload.get("episode") or {}
         if not isinstance(episode_payload, dict):
             episode_payload = {}
         url = str(episode_payload.get("url") or payload.get("url") or "").strip()
         if not url:
-            return {"success": False, "message": "缺少 m3u8 地址", "data": {}}
+            return _api_response(success=False, message="缺少 m3u8 地址", data={})
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            return {"success": False, "message": "只允许 http/https m3u8 地址", "data": {}}
+            return _api_response(
+                success=False,
+                message="只允许 http/https m3u8 地址",
+                data={},
+            )
         season_value = episode_payload.get("season")
         if season_value in (None, ""):
             season_value = payload.get("season")
+        season, season_invalid = _episode_number(
+            season_value,
+            default=1,
+            minimum=0,
+        )
+        episode_value = episode_payload.get("episode")
+        if episode_value in (None, ""):
+            episode_value = payload.get("episode")
+        episode_number, episode_invalid = _episode_number(
+            episode_value,
+            default=1,
+            minimum=1,
+        )
+        if season_invalid or episode_invalid or season is None or episode_number is None:
+            return _api_response(success=False, message="季集参数无效", data={})
         episode = CmsEpisode(
-            season=int(season_value) if season_value not in (None, "") else 1,
-            episode=int(episode_payload.get("episode") or payload.get("episode") or 1),
+            season=season,
+            episode=episode_number,
             label=str(episode_payload.get("label") or ""),
             url=url,
-            season_known=bool(episode_payload.get("season_known", True)),
+            season_known=_bool(episode_payload.get("season_known", True), True),
         )
         media_type = _media_type_value(payload.get("media_type") or "tv")
         root = self._effective_root(media_type=media_type)
         if not root:
-            return {"success": False, "message": "未找到下载目录，请先配置插件目录或 MoviePilot 目录设置", "data": {}}
+            return _api_response(
+                success=False,
+                message="未找到下载目录，请先配置插件目录或 MoviePilot 目录设置",
+                data={},
+            )
         media_id = str(payload.get("media_id") or payload.get("vod_id") or "").strip()
         if not media_id:
             normalized_url = parsed._replace(
@@ -5236,10 +6283,34 @@ class LunaTVSource(_PluginBase):
                 fragment="",
             ).geturl()
             media_id = f"manual:{hashlib.sha256(normalized_url.encode('utf-8')).hexdigest()}"
+        task_title = str(payload.get("title") or "未命名")
+        task_year = str(payload.get("year") or "")
+        if (
+            media_type == "tv"
+            and task_title.strip()
+            and task_title != "未命名"
+            and not str(payload.get("host_media_id") or "").strip()
+        ):
+            # 手动下载与订阅刷新对齐：电视剧统一改用 TMDB 关联的作品首播年，
+            # 避免按 CMS 行的播出年把各季落进不同目录，绿联出现同剧多条目。
+            association = self._associate_tmdb(
+                CmsResult(
+                    source_key=media_id.split(":", 1)[0] or PLUGIN_MEDIA_SOURCE,
+                    source_name="",
+                    vod_id=media_id.split(":", 1)[-1],
+                    title=task_title,
+                    year=task_year,
+                    media_type="tv",
+                    remark="",
+                ),
+                include_candidates=False,
+            )
+            if association.get("status") == "matched":
+                task_year = str(association.get("year") or "").strip() or task_year
         task = DownloadTask.from_episode(
             episode,
-            title=normalize_media_title(str(payload.get("title") or "未命名")),
-            year=str(payload.get("year") or ""),
+            title=normalize_media_title(task_title),
+            year=task_year,
             media_type=media_type,
             root=root,
             mode=str(payload.get("mode") or self._config.get("mode") or "download"),
@@ -5248,10 +6319,56 @@ class LunaTVSource(_PluginBase):
             media_source="lunatv",
             media_id=media_id,
         )
+        candidate_value = (
+            episode_payload["source_candidates"]
+            if "source_candidates" in episode_payload
+            else payload.get("source_candidates")
+        )
+        task.source_candidates = normalize_source_candidates(
+            candidate_value,
+            current_url=url,
+        )
+        manual_classification = self._classification_from_context(
+            payload.get("media"),
+            payload.get("media_info"),
+            explicit=payload.get("classification")
+            or payload.get("classification_info")
+            or payload.get("media_classification"),
+            media_source=payload.get("host_media_source")
+            or payload.get("media_source"),
+            media_id=payload.get("host_media_id") or payload.get("media_id"),
+        )
+        task.host_media_source = _coerce_media_identity_source(
+            payload.get("host_media_source")
+            or manual_classification.get("media_source")
+            or payload.get("media_source")
+        )
+        task.host_media_id = str(
+            payload.get("host_media_id")
+            or manual_classification.get("media_id")
+            or payload.get("media_id")
+            or media_id
+        ).strip()
+        self._apply_task_classification(
+            task,
+            self._classification_for_identity(
+                manual_classification,
+                task.host_media_source or task.source_key,
+                task.host_media_id or task.media_id,
+            ),
+        )
         if not queue.enqueue(task):
-            return {"success": False, "message": "任务重复，或未配置下载目录", "data": {}}
+            return _api_response(
+                success=False,
+                message="任务重复，或未配置下载目录",
+                data={},
+            )
         self._start_queue()
-        return {"success": True, "message": "已加入下载队列", "data": {"task_id": task.task_id}}
+        return _api_response(
+            success=True,
+            message="已加入下载队列",
+            data={"task_id": task.task_id},
+        )
 
     def _record_completion(self, task: DownloadTask, output: str) -> None:
         self._remember_completed_download_size(task, output)
@@ -5313,33 +6430,103 @@ class LunaTVSource(_PluginBase):
         else:
             self._sync_media_server()
 
-    def api_sync(self) -> Dict[str, Any]:
+    def api_sync(self) -> Any:
         if not self._enabled:
-            return {"success": False, "message": "请先启用插件", "data": {}}
+            return _api_response(success=False, message="请先启用插件", data={})
         started = self._start_background(self.refresh_subscriptions)
-        return {"success": True, "message": "已加入刷新队列" if started else "刷新正在执行", "data": {"started": started}}
+        return _api_response(
+            success=True,
+            message="已加入刷新队列" if started else "刷新正在执行",
+            data={"started": started},
+        )
 
-    def api_retry(self, task_id: str) -> Dict[str, Any]:
+    def api_retry(self, task_id: str) -> Any:
         queue = self._queue
         if not queue or not queue.retry(task_id):
-            return {"success": False, "message": "任务不存在或不可重试", "data": {}}
+            return _api_response(
+                success=False,
+                message="任务不存在或不可重试",
+                data={},
+            )
         self._clear_download_metrics(task_id)
-        return {"success": True, "data": {"task_id": task_id}}
+        return _api_response(success=True, data={"task_id": task_id})
 
     def _start_background(self, func) -> bool:
+        if getattr(func, "__name__", "") != "refresh_subscriptions":
+            # Keep this helper usable for compatibility hooks while making
+            # thread-start failures release the guard immediately.
+            with self._refresh_lock:
+                if self._refresh_running:
+                    return False
+                self._refresh_running = True
+
+            def generic_runner() -> None:
+                try:
+                    func()
+                finally:
+                    with self._refresh_lock:
+                        self._refresh_running = False
+                        self._refresh_thread = None
+
+            thread = threading.Thread(
+                target=generic_runner,
+                name="lunatvsource-refresh",
+                daemon=True,
+            )
+            with self._refresh_lock:
+                self._refresh_thread = thread
+            try:
+                thread.start()
+            except Exception:
+                with self._refresh_lock:
+                    self._refresh_running = False
+                    self._refresh_thread = None
+                raise
+            return True
+
+        if not self._enabled or not self._subscription_refresh_execution_lock.acquire(
+            blocking=False
+        ):
+            return False
         with self._refresh_lock:
-            if self._refresh_running:
+            if not self._enabled or self._refresh_stop.is_set() or self._refresh_running:
+                self._subscription_refresh_execution_lock.release()
                 return False
+            stop_event = threading.Event()
+            self._active_refresh_stop = stop_event
+            self._refresh_queue = self._queue
+            self._refresh_owner_thread = None
             self._refresh_running = True
 
         def runner() -> None:
             try:
-                func()
+                self._run_subscription_refresh()
+            except Exception as exc:
+                # Background scheduler/event callers cannot receive an
+                # exception.  _run_subscription_refresh has already persisted
+                # the failure status for the workbench.
+                self._logger.warning("LunaTV 后台订阅刷新失败：%s", exc)
             finally:
-                with self._refresh_lock:
-                    self._refresh_running = False
+                self._finish_subscription_refresh(stop_event)
+                self._subscription_refresh_execution_lock.release()
 
-        threading.Thread(target=runner, name="lunatvsource-refresh", daemon=True).start()
+        thread = threading.Thread(
+            target=runner,
+            name="lunatvsource-refresh",
+            daemon=True,
+        )
+        with self._refresh_lock:
+            self._refresh_thread = thread
+        try:
+            thread.start()
+        except Exception:
+            with self._refresh_lock:
+                self._refresh_running = False
+                self._refresh_thread = None
+                self._active_refresh_stop = None
+                self._refresh_queue = None
+            self._subscription_refresh_execution_lock.release()
+            raise
         return True
 
     @staticmethod
@@ -5390,6 +6577,162 @@ class LunaTVSource(_PluginBase):
         return True
 
     @staticmethod
+    def _subscription_title_variant_suffix(
+        result_title: str,
+        subscription_title: str,
+    ) -> Optional[str]:
+        """Return a CMS story-arc suffix belonging to the subscribed title."""
+
+        requested = normalize_search_title(subscription_title).strip()
+        candidate = normalize_search_title(result_title).strip()
+        requested_folded = requested.casefold()
+        candidate_folded = candidate.casefold()
+        if not requested_folded or candidate_folded == requested_folded:
+            return "" if requested_folded else None
+        if not candidate_folded.startswith(requested_folded):
+            return None
+        remainder = candidate[len(requested) :]
+        separators = " \t:：·•・∙-_—–/|"
+        if not remainder or remainder[0] not in separators:
+            return None
+        suffix = remainder.strip(separators).casefold()
+        return suffix or None
+
+    @classmethod
+    def _map_subscription_title_variant_seasons(
+        cls,
+        prepared_results: List[Tuple[CmsResult, Dict[str, Any]]],
+        *,
+        title: str,
+        year: str,
+        requested_season: int,
+    ) -> List[Tuple[CmsResult, Dict[str, Any]]]:
+        """Map unlabelled CMS story arcs to seasons for one native TV series.
+
+        Some CMS providers publish a series as ``剧名 篇章名`` rows instead of
+        carrying Sxx markers.  When the same source also includes the exact
+        premiere-title row, the ordered title variants form a safe season
+        family.  Related part rows are merged and their episode numbers are
+        continued before the normal subscription ranking runs.
+        """
+
+        if requested_season <= 1:
+            return prepared_results
+        canonical_title = normalize_search_title(title).strip()
+        if not canonical_title:
+            return prepared_results
+        canonical_year_match = re.search(r"(?:19|20)\d{2}", str(year or ""))
+        canonical_year = (
+            canonical_year_match.group(0) if canonical_year_match else str(year or "").strip()
+        )
+        mapped = list(prepared_results)
+        by_source: Dict[
+            Tuple[str, str], List[Tuple[int, str, int]]
+        ] = {}
+        for index, (result, _association) in enumerate(mapped):
+            if result.media_type != "tv" or _has_explicit_tv_season(result):
+                continue
+            suffix = cls._subscription_title_variant_suffix(result.title, canonical_title)
+            result_year = re.search(r"(?:19|20)\d{2}", str(result.year or ""))
+            if suffix is None or result_year is None or not result.episodes:
+                continue
+            by_source.setdefault(
+                (str(result.source_key), str(result.source_name)), []
+            ).append((index, suffix, int(result_year.group(0))))
+
+        separators = " \t:：·•・∙-_—–/|."
+
+        def suffix_prefix(prefix: str, value: str) -> bool:
+            if prefix == value:
+                return True
+            return bool(
+                prefix
+                and value.startswith(prefix)
+                and value[len(prefix) : len(prefix) + 1] in separators
+            )
+
+        for members in by_source.values():
+            exact = [member for member in members if member[1] == ""]
+            if not exact:
+                continue
+            if canonical_year and not any(
+                str(member[2]) == canonical_year for member in exact
+            ):
+                continue
+            suffixes = {suffix for _index, suffix, _year in members}
+            roots: Dict[str, str] = {}
+            for suffix in suffixes:
+                if not suffix:
+                    roots[suffix] = ""
+                    continue
+                prefixes = [
+                    candidate
+                    for candidate in suffixes
+                    if candidate and suffix_prefix(candidate, suffix)
+                ]
+                roots[suffix] = min(prefixes, key=lambda value: (len(value), value))
+
+            grouped: Dict[str, List[Tuple[int, str, int]]] = {}
+            for member in members:
+                grouped.setdefault(roots[member[1]], []).append(member)
+            if requested_season > len(grouped) or len(grouped) < 2:
+                continue
+            ordered_roots = sorted(
+                grouped,
+                key=lambda root: (
+                    root != "",
+                    min(member[2] for member in grouped[root]),
+                    root,
+                ),
+            )
+            for season, root in enumerate(ordered_roots, start=1):
+                variants: Dict[str, List[Tuple[int, str, int]]] = {}
+                for member in grouped[root]:
+                    variants.setdefault(member[1], []).append(member)
+                offset = 0
+                for suffix in sorted(
+                    variants,
+                    key=lambda value: (
+                        min(member[2] for member in variants[value]),
+                        value,
+                    ),
+                ):
+                    variant_max = offset
+                    for index, _suffix, _result_year in variants[suffix]:
+                        result, association = mapped[index]
+                        episodes = tuple(
+                            replace(
+                                episode,
+                                season=season,
+                                episode=(
+                                    int(episode.episode)
+                                    if int(episode.episode) > offset
+                                    else offset + max(1, int(episode.episode))
+                                ),
+                                season_known=True,
+                            )
+                            for episode in result.episodes
+                        )
+                        if episodes:
+                            variant_max = max(
+                                variant_max,
+                                max(int(episode.episode) for episode in episodes),
+                            )
+                        mapped[index] = (
+                            replace(
+                                result,
+                                title=canonical_title,
+                                year=canonical_year or result.year,
+                                episodes=episodes,
+                                season_range=(season, season),
+                                season_ambiguous=False,
+                            ),
+                            association,
+                        )
+                    offset = variant_max
+        return mapped
+
+    @staticmethod
     def _subscription_episode_bounds(
         subscribe: Any,
         association: Dict[str, Any],
@@ -5426,7 +6769,7 @@ class LunaTVSource(_PluginBase):
                 total_episode = max(total_episode, media_total)
         return start_episode, total_episode
 
-    def refresh_subscriptions(self) -> Dict[str, Any]:
+    def _run_subscription_refresh(self) -> Dict[str, Any]:
         started_at = time.time()
         with self._followup_status_lock:
             self._followup_generations["subscription_refresh"] += 1
@@ -5437,16 +6780,19 @@ class LunaTVSource(_PluginBase):
         try:
             result = self._refresh_subscriptions_once()
         except Exception as exc:
-            self._record_followup_status(
-                "subscription_refresh",
-                started_at=started_at,
-                success=False,
-                error=str(exc),
-                generation=followup_generation,
-            )
+            if not self._refresh_cancelled():
+                self._record_followup_status(
+                    "subscription_refresh",
+                    started_at=started_at,
+                    success=False,
+                    error=_safe_error_message(exc, "订阅刷新失败"),
+                    generation=followup_generation,
+                )
             raise
         else:
-            error = str(result.get("error") or "")
+            if result.get("cancelled") or self._refresh_cancelled():
+                return result
+            error = _safe_error_message(result.get("error"), "")
             self._record_followup_status(
                 "subscription_refresh",
                 started_at=started_at,
@@ -5470,6 +6816,43 @@ class LunaTVSource(_PluginBase):
             with self._followup_status_lock:
                 self._subscription_refresh_active.discard(followup_generation)
 
+    def _finish_subscription_refresh(self, stop_event: threading.Event) -> None:
+        with self._refresh_lock:
+            if self._active_refresh_stop is not stop_event:
+                return
+            self._refresh_running = False
+            self._refresh_thread = None
+            self._refresh_owner_thread = None
+            self._active_refresh_stop = None
+            self._refresh_queue = None
+
+    def refresh_subscriptions(self) -> Dict[str, Any]:
+        """Run one serialized subscription refresh in the current thread."""
+        if not self._enabled:
+            return self._cancelled_refresh_result()
+        if not self._subscription_refresh_execution_lock.acquire(blocking=False):
+            return {
+                **self._cancelled_refresh_result(),
+                "skipped": True,
+                "running": True,
+                "message": "订阅刷新正在执行",
+            }
+        with self._refresh_lock:
+            if not self._enabled or self._refresh_stop.is_set() or self._refresh_running:
+                self._subscription_refresh_execution_lock.release()
+                return self._cancelled_refresh_result()
+            stop_event = threading.Event()
+            self._active_refresh_stop = stop_event
+            self._refresh_queue = self._queue
+            self._refresh_owner_thread = threading.current_thread()
+            self._refresh_thread = None
+            self._refresh_running = True
+        try:
+            return self._run_subscription_refresh()
+        finally:
+            self._finish_subscription_refresh(stop_event)
+            self._subscription_refresh_execution_lock.release()
+
     def _refresh_subscriptions_once(self) -> Dict[str, Any]:
         """读取 MoviePilot 活跃订阅；宿主缺少订阅操作器时安全返回。"""
         try:
@@ -5479,7 +6862,7 @@ class LunaTVSource(_PluginBase):
             return {"subscriptions": 0, "queued": 0, "reconciled": 0}
 
         queue = self._queue
-        if queue is None:
+        if queue is None or self._refresh_cancelled(queue):
             return {"subscriptions": 0, "queued": 0, "reconciled": 0}
         try:
             try:
@@ -5490,7 +6873,15 @@ class LunaTVSource(_PluginBase):
                 subscribes = SubscribeOper().list()
         except Exception as exc:
             self._logger.warning("读取 MoviePilot 订阅失败：%s", exc)
-            return {"subscriptions": 0, "queued": 0, "reconciled": 0, "error": str(exc)}
+            return {
+                "subscriptions": 0,
+                "queued": 0,
+                "reconciled": 0,
+                "error": _safe_error_message(exc, "读取 MoviePilot 订阅失败"),
+            }
+
+        if self._refresh_cancelled(queue):
+            return self._cancelled_refresh_result()
 
         client = self._client()
         queued = 0
@@ -5512,7 +6903,10 @@ class LunaTVSource(_PluginBase):
             active_subscribes.append(subscribe)
         native_progress_ids: set[int] = set()
         native_progress_episodes: Dict[int, set[int]] = {}
+        queue_outputs = _completed_queue_outputs(queue)
         for subscribe in active_subscribes:
+            if self._refresh_cancelled(queue):
+                return self._cancelled_refresh_result()
             subscribe_id = 0
             if _media_type_value(getattr(subscribe, "type", "")) == "tv":
                 try:
@@ -5524,6 +6918,7 @@ class LunaTVSource(_PluginBase):
             title = str(getattr(subscribe, "name", "") or getattr(subscribe, "keyword", "")).strip()
             if not title:
                 continue
+            subscription_year = str(getattr(subscribe, "year", "") or "").strip()
             normalized_title = title
             raw_subscription_season = getattr(subscribe, "season", 0)
             try:
@@ -5543,6 +6938,14 @@ class LunaTVSource(_PluginBase):
             try:
                 identity_source = _coerce_media_identity_source(getattr(subscribe, "media_source", ""))
                 identity_id = str(getattr(subscribe, "media_id", "") or "").strip()
+                subscription_classification = self._classification_from_context(
+                    getattr(subscribe, "media_info", None),
+                    getattr(subscribe, "media", None),
+                    explicit=getattr(subscribe, "classification", None)
+                    or getattr(subscribe, "media_classification", None),
+                    media_source=identity_source,
+                    media_id=identity_id,
+                )
                 is_plugin_season = (
                     identity_source == PLUGIN_MEDIA_SOURCE
                     and subscription_season > 0
@@ -5560,7 +6963,7 @@ class LunaTVSource(_PluginBase):
                 else:
                     search_query, _ = (self._ai or AiTitleNormalizer(False)).normalize(
                         title,
-                        str(getattr(subscribe, "year", "") or ""),
+                        subscription_year,
                         str(getattr(subscribe, "type", "") or ""),
                     )
                     normalized_title = search_query or title
@@ -5601,6 +7004,13 @@ class LunaTVSource(_PluginBase):
                             )
                         break
                 if is_season_subscription:
+                    if identity_source != PLUGIN_MEDIA_SOURCE and identity_id:
+                        prepared_results = self._map_subscription_title_variant_seasons(
+                            prepared_results,
+                            title=normalized_title,
+                            year=subscription_year,
+                            requested_season=subscription_season,
+                        )
                     associations = {
                         (result.source_key, result.vod_id): association
                         for result, association in prepared_results
@@ -5615,6 +7025,23 @@ class LunaTVSource(_PluginBase):
                         )
                     ]
                 results = prepared_results
+                subscription_tv_has_season_family = False
+                if _media_type_value(subscription_type) == "tv":
+                    title_matches = [
+                        result
+                        for result, _association in results
+                        if self._subscription_result_matches(
+                            result,
+                            {},
+                            title=normalized_title,
+                            year="",
+                            identity_source="",
+                            identity_id="",
+                        )
+                    ]
+                    subscription_tv_has_season_family = (
+                        len(_explicit_tv_season_numbers(title_matches)) >= 2
+                    )
             except Exception as exc:
                 self._logger.warning("订阅搜索失败 title=%s error=%s", title, exc)
                 continue
@@ -5640,7 +7067,12 @@ class LunaTVSource(_PluginBase):
                     result,
                     association,
                     title=normalized_title,
-                    year=str(getattr(subscribe, "year", "") or ""),
+                    # A native TV subscription identifies the series, while
+                    # CMS rows often carry each season's release year. Once
+                    # multiple explicit seasons are present, the subscription
+                    # identity is safer than filtering later seasons by a
+                    # row-level year.
+                    year=("" if subscription_tv_has_season_family else subscription_year),
                     identity_source=identity_source,
                     identity_id=identity_id,
                     expected_identity=expected_identity,
@@ -5657,21 +7089,15 @@ class LunaTVSource(_PluginBase):
                     result.season_ambiguous and season > 0 and season_in_range
                 ):
                     matching_results.append((result, association))
-            episode_candidates: Dict[Tuple[int, int], List[str]] = {}
+            fallback_results: List[Tuple[CmsResult, Dict[str, Any]]] = []
             if str(self._config.get("source_strategy") or "first") != "all":
-                matching_results = self._rank_subscription_results(
+                ranked_results = self._rank_subscription_results(
                     matching_results,
                     season=season,
                     subscribe=subscribe,
                 )
-                # 候选表必须在 top-1 截断【之前】建立：截断后只剩排名第一的
-                # 那个源，备选地址会在这一行被永久丢弃，后面无从换源。
-                if self._source_fallback_enabled():
-                    episode_candidates = self._collect_episode_candidates(
-                        matching_results,
-                        season=season,
-                    )
-                matching_results = matching_results[:1]
+                fallback_results = list(ranked_results)
+                matching_results = ranked_results[:1]
             if is_season_subscription:
                 selected_results: List[Tuple[CmsResult, Dict[str, Any]]] = []
                 ambiguous_results: List[Tuple[CmsResult, Dict[str, Any]]] = []
@@ -5680,16 +7106,12 @@ class LunaTVSource(_PluginBase):
                         ambiguous_results.append((result, association))
                         continue
 
+                    episode_candidates: Dict[Tuple[int, int], List[CmsEpisode]] = {}
                     start_episode, total_episode = self._subscription_episode_bounds(
                         subscribe,
                         association,
                         season,
                     )
-                    # 本分支只在局部持有 CmsEpisode 对象；共享的
-                    # episode_candidates 是 url 字符串表（可能已由
-                    # _collect_episode_candidates 填入跨源候选），混入
-                    # 对象会让后面的 .url 访问在 str 上崩溃。
-                    season_episode_map: Dict[Tuple[int, int], List[CmsEpisode]] = {}
                     for episode in result.episodes:
                         if season > 0 and episode.season != season:
                             continue
@@ -5697,13 +7119,13 @@ class LunaTVSource(_PluginBase):
                             continue
                         if total_episode > 0 and episode.episode > total_episode:
                             continue
-                        season_episode_map.setdefault(
+                        episode_candidates.setdefault(
                             (int(episode.season), int(episode.episode)), []
                         ).append(episode)
 
                     conflict_urls: List[str] = []
                     unique_candidates: Dict[Tuple[int, int], List[CmsEpisode]] = {}
-                    for key, candidates in season_episode_map.items():
+                    for key, candidates in episode_candidates.items():
                         seen_urls: set[str] = set()
                         unique_candidates[key] = []
                         for candidate in candidates:
@@ -5716,19 +7138,6 @@ class LunaTVSource(_PluginBase):
                             conflict_urls.extend(
                                 candidate.url for candidate in unique_candidates[key]
                             )
-
-                    if self._source_fallback_enabled():
-                        # 整季订阅分支在 unique_candidates 里持有的是
-                        # CmsEpisode 对象；候选表必须存 url 字符串，否则
-                        # alt_urls 会把对象字典落盘，重启后严格校验拒载。
-                        for _key, _cands in unique_candidates.items():
-                            _merged = episode_candidates.setdefault(_key, [])
-                            _seen = set(_merged)
-                            for _cand in _cands:
-                                _url = str(_cand.url or "").strip()
-                                if _url and _url not in _seen:
-                                    _merged.append(_url)
-                                    _seen.add(_url)
 
                     conflict_heights = self._probe_resource_urls(conflict_urls)
                     selected_episodes: List[CmsEpisode] = []
@@ -5762,23 +7171,22 @@ class LunaTVSource(_PluginBase):
                                 detail=result.detail,
                                 season_range=result.season_range,
                                 season_ambiguous=False,
+                                poster_path=result.poster_path,
                             ),
                             association,
                         )
                     )
                 matching_results = ambiguous_results + selected_results
             for result, association in matching_results:
+                if self._refresh_cancelled(queue):
+                    return self._cancelled_refresh_result()
                 if result.season_ambiguous:
                     # A flat 1-8 season bundle cannot be named safely without
                     # exact season counts.  TMDB mapping above resolves the
                     # common case; otherwise leave it for manual selection.
                     skipped_ambiguous += 1
                     continue
-                root = self._effective_root(
-                    subscribe,
-                    result.media_type,
-                    media=self._association_media_info(result.media_type, association),
-                )
+                root = self._effective_root(subscribe, result.media_type)
                 if not root:
                     skipped_no_directory += 1
                     continue
@@ -5796,6 +7204,8 @@ class LunaTVSource(_PluginBase):
                     )
                     result_episodes = (best_episode,)
                 for episode in result_episodes:
+                    if self._refresh_cancelled(queue):
+                        return self._cancelled_refresh_result()
                     if season > 0 and episode.season != season:
                         continue
                     tmdb_source = _coerce_media_identity_source(association.get("media_source"))
@@ -5805,10 +7215,19 @@ class LunaTVSource(_PluginBase):
                         or (normalized_title if normalized_title != title else result.title)
                         or "未命名"
                     )
+                    # 命名年必须与作品身份一致：CMS 行常带发布年（如
+                    # 海底小纵队 2020），而 TMDB 关联年才是媒体库目录使用的
+                    # 年份。沿用 CMS 年份会让整理链落到另一个年份目录，
+                    # 在 Emby/绿联形成同剧不同条目。
+                    task_year = (
+                        str(association.get("year") or "").strip()
+                        or subscription_year
+                        or str(result.year or "").strip()
+                    )
                     task = DownloadTask.from_episode(
                         episode,
                         title=normalize_media_title(task_title),
-                        year=result.year,
+                        year=task_year,
                         media_type=result.media_type,
                         root=root,
                         mode=str(self._config.get("mode") or "download"),
@@ -5835,26 +7254,13 @@ class LunaTVSource(_PluginBase):
                             else f"{result.source_key}:{result.vod_id}"
                         ),
                     )
-                    # 备选源：同一集在其它资源站上的地址（已按排名顺序），
-                    # 剔除当前正在使用的那个，截断到配置上限。
-                    fallback_urls = [
-                        candidate_url
-                        for candidate_url in episode_candidates.get(
-                            (int(episode.season), int(episode.episode)), []
+                    if fallback_results:
+                        task.source_candidates = self._subscription_source_candidates(
+                            fallback_results,
+                            season=season,
+                            episode=int(episode.episode),
+                            current_url=episode.url,
                         )
-                        if candidate_url and candidate_url != task.url
-                    ]
-                    if fallback_urls:
-                        # 入队时先用健康探针挑「活链」，避免第一跳就撞上 404/403；
-                        # 若全部探测失败则保留原始候选（运行时仍可跨源解析器兜底）。
-                        live = self._filter_live_urls(fallback_urls)
-                        chosen = (
-                            live[: self._fallback_max_sources()]
-                            if live
-                            else fallback_urls[: self._fallback_max_sources()]
-                        )
-                        if chosen:
-                            task.alt_urls = chosen
                     if identity_source != PLUGIN_MEDIA_SOURCE and identity_id:
                         task.host_media_source = identity_source
                         task.host_media_id = identity_id
@@ -5865,7 +7271,17 @@ class LunaTVSource(_PluginBase):
                         # completion transfer can scrape and file the media.
                         task.host_media_source = tmdb_source
                         task.host_media_id = tmdb_id
+                    self._apply_task_classification(
+                        task,
+                        self._classification_for_identity(
+                            subscription_classification,
+                            task.host_media_source or task.source_key,
+                            task.host_media_id or task.media_id,
+                        ),
+                    )
                     existing_path = self._local_episode_path(task)
+                    if self._refresh_cancelled(queue):
+                        return self._cancelled_refresh_result()
                     if existing_path is not None:
                         # Older plugin versions could leave a correctly
                         # downloaded MP4/STRM without the V3 download-history
@@ -5876,6 +7292,8 @@ class LunaTVSource(_PluginBase):
                             task.downloaded_bytes = max(0, existing_path.stat().st_size)
                         except OSError:
                             task.downloaded_bytes = 0
+                        if self._refresh_cancelled(queue):
+                            return self._cancelled_refresh_result()
                         queue.reconcile_completed(task, output=str(existing_path))
                         reconciled += 1
                         if subscribe_id and int(task.episode or 0) > 0:
@@ -5883,7 +7301,50 @@ class LunaTVSource(_PluginBase):
                                 subscribe_id, set()
                             ).add(int(task.episode))
                         continue
+                    recorded_output = queue_outputs.by_identity.get(
+                        task.identity_key, ""
+                    )
+                    if not recorded_output:
+                        # The episode may have been fetched from another source
+                        # in the same library: MoviePilot files and scrapes by
+                        # the host media identity, so a finished row of a
+                        # different source still proves this episode exists.
+                        media_episode_key = task.media_episode_key
+                        if media_episode_key:
+                            recorded_output = queue_outputs.by_media_episode.get(
+                                media_episode_key, ""
+                            )
+                    if recorded_output:
+                        # The artifact already moved into the media library, so
+                        # the on-disk check above cannot see it any more.  The
+                        # finished queue row is the only local record left:
+                        # rebuild the host download history from it instead of
+                        # losing the episode counter.
+                        self._record_native_history(task, recorded_output)
+                        if self._refresh_cancelled(queue):
+                            return self._cancelled_refresh_result()
+                        if not queue.reconcile_completed(task, output=recorded_output):
+                            # An older refresh queued this episode again while
+                            # the host download history was still missing it.
+                            # The artifact is in the library now, so drop that
+                            # duplicate instead of downloading it twice.
+                            dropped = self._discard_superseded_task(queue, task)
+                            if dropped:
+                                self._logger.info(
+                                    "LunaTV 已在媒体库，移除重复排队任务：%s S%sE%s",
+                                    task.title,
+                                    task.season,
+                                    task.episode,
+                                )
+                        reconciled += 1
+                        if subscribe_id and int(task.episode or 0) > 0:
+                            native_progress_episodes.setdefault(
+                                subscribe_id, set()
+                            ).add(int(task.episode))
+                        continue
                     if self._native_history_has_episode(task):
+                        if self._refresh_cancelled(queue):
+                            return self._cancelled_refresh_result()
                         queue.reconcile_completed(task)
                         reconciled += 1
                         if subscribe_id and int(task.episode or 0) > 0:
@@ -5903,13 +7364,29 @@ class LunaTVSource(_PluginBase):
                                 in self._current_searchable_source_keys()
                             )
                         )
-                        enqueued = source_still_enabled and queue.enqueue(task)
+                        with self._refresh_lock:
+                            active_stop = self._active_refresh_stop
+                            refresh_current = (
+                                self._enabled
+                                and self._queue is queue
+                                and not self._refresh_stop.is_set()
+                                and not (active_stop and active_stop.is_set())
+                            )
+                            enqueued = (
+                                refresh_current
+                                and source_still_enabled
+                                and queue.enqueue(task)
+                            )
                     if enqueued:
                         queued += 1
+        if self._refresh_cancelled(queue):
+            return self._cancelled_refresh_result()
         if queued:
             self._start_queue()
         unrefreshed_subscriptions: set[int] = set()
         if native_progress_ids:
+            if self._refresh_cancelled(queue):
+                return self._cancelled_refresh_result()
             if _HostMediaServerChain is None:
                 handled_ids = (
                     self._backfill_native_subscription_progress(
@@ -5961,13 +7438,6 @@ class LunaTVSource(_PluginBase):
     def run_queue(self) -> Dict[str, Any]:
         if not self._queue:
             return {"processed": 0}
-        # 无进展看门狗：把「下载中一直不动」的任务转成换源轮转。
-        # 派发循环只在有待处理任务时才跑，队列里唯一的任务卡住时不会自检查，
-        # 因此必须由定时扫描驱动，卡住的下载才能被中止并换源。
-        try:
-            self._queue.reap_stalled_tasks()
-        except Exception as exc:  # pragma: no cover - 看门狗不得影响派发
-            self._logger.warning("LunaTV 无进展看门狗扫描失败: %s", exc)
         return {"processed": 0, "scheduled": self._queue.wake()}
 
     def _start_queue(self) -> bool:
@@ -5977,9 +7447,10 @@ class LunaTVSource(_PluginBase):
             return False
         return queue.wake()
 
-    def get_media_source(self) -> List[Dict[str, Any]]:
-        """LunaTV participates in the global search instead of adding an empty Explore tab."""
-        return []
+    def get_media_source(self) -> List[Any]:
+        """Declare LunaTV's CMS facts to the host classification protocol."""
+        declaration = build_media_source_declaration()
+        return [declaration] if declaration is not None else []
 
     def _active_download_torrent(
         self, task: DownloadTask, *, finalizing: bool = False
@@ -6084,7 +7555,7 @@ class LunaTVSource(_PluginBase):
                 )
             )
         return (
-            str(task.source_key or "").strip(),
+            task.stable_source_identity,
             media_identity,
             season,
             str(task.mode or "").strip(),
@@ -6112,12 +7583,15 @@ class LunaTVSource(_PluginBase):
     ) -> Any:
         """把同一电视剧、同一季的逐集执行单元投影成一个原生下载任务。"""
         finalizing_task_ids = finalizing_task_ids or set()
+        group_finalizing_task_ids = finalizing_task_ids.intersection(
+            str(task.task_id or "") for task in tasks
+        )
         active_states = {"pending", "running", "paused", "failed"}
         active_tasks = [
             task
             for task in tasks
             if str(task.state or "").lower() in active_states
-            or str(task.task_id or "") in finalizing_task_ids
+            or str(task.task_id or "") in group_finalizing_task_ids
         ]
         if not active_tasks:
             raise ValueError("整季没有活跃下载任务")
@@ -6140,7 +7614,7 @@ class LunaTVSource(_PluginBase):
             1
             for task in tasks
             if str(task.state or "").lower() == "completed"
-            and str(task.task_id or "") not in finalizing_task_ids
+            and str(task.task_id or "") not in group_finalizing_task_ids
         )
         progress_units = 0.0
         total_size = 0.0
@@ -6148,7 +7622,7 @@ class LunaTVSource(_PluginBase):
         finalizing_count = 0
         for task in tasks:
             task_state = str(task.state or "").lower()
-            is_finalizing = str(task.task_id or "") in finalizing_task_ids
+            is_finalizing = str(task.task_id or "") in group_finalizing_task_ids
             if is_finalizing:
                 progress_units += 0.99
                 finalizing_count += 1
@@ -6193,7 +7667,7 @@ class LunaTVSource(_PluginBase):
         )
         group_state = (
             "downloading"
-            if finalizing_task_ids
+            if group_finalizing_task_ids
             or any(str(task.state or "").lower() in {"pending", "running"} for task in active_tasks)
             else "failed" if failed_count == len(active_tasks) else "paused"
         )
@@ -6206,7 +7680,19 @@ class LunaTVSource(_PluginBase):
         left_time = (
             f"下载失败 {failed_count} 集"
             if group_state == "failed"
-            else f"已下载 {completed_count}/{total_count} 集"
+            else (
+                f"等待下载 · 已下载 {completed_count}/{total_count} 集"
+                if not group_finalizing_task_ids
+                and not any(
+                    str(task.state or "").lower() == "running"
+                    for task in active_tasks
+                )
+                and any(
+                    str(task.state or "").lower() == "pending"
+                    for task in active_tasks
+                )
+                else f"已下载 {completed_count}/{total_count} 集"
+            )
         )
         if finalizing_count == 1:
             left_time += (
@@ -6309,7 +7795,25 @@ class LunaTVSource(_PluginBase):
                 return
             current = path.parent
             while current != root and root in current.parents:
-                current.rmdir()
+                removed = False
+                for attempt in range(20):
+                    try:
+                        current.rmdir()
+                        removed = True
+                        break
+                    except FileNotFoundError:
+                        removed = True
+                        break
+                    except OSError:
+                        try:
+                            if any(current.iterdir()):
+                                return
+                        except OSError:
+                            return
+                        if attempt < 19:
+                            time.sleep(0.05)
+                if not removed:
+                    return
                 current = current.parent
         except (OSError, RuntimeError, TypeError, ValueError):
             return
@@ -6747,28 +8251,31 @@ class LunaTVSource(_PluginBase):
         if not query:
             return []
         try:
-            search_query, _ = (self._ai or AiTitleNormalizer(False)).normalize(
-                query,
-                str(getattr(meta, "year", "") or ""),
-                _media_type_value(getattr(meta, "type", "")),
-            )
+            # MoviePilot's global search is latency-sensitive.  The optional
+            # host LLM must not gate it; deterministic cleanup already handles
+            # release tags, season/episode suffixes and language markers.
+            search_query = normalize_search_title(query)
             client = self._client()
+            search_kwargs: Dict[str, Any] = {
+                "limit": 8,
+                "stop_after_first_source": False,
+                "enrich": False,
+                "include_posters": True,
+                "max_workers": NATIVE_MEDIA_SEARCH_WORKERS,
+                "parallel_wait_timeout": NATIVE_MEDIA_SEARCH_TIMEOUT,
+            }
+            if _media_type_value(getattr(meta, "type", "")) == "tv":
+                search_kwargs["expand_tv_episode_rows"] = True
             results = self._filter_currently_searchable_results(
-                client.search(
-                    search_query,
-                    limit=8,
-                    stop_after_first_source=True,
-                    enrich=False,
-                ),
+                client.search(search_query, **search_kwargs),
                 client,
             )
             medias = []
-            for result in self._season_media_cards(results):
-                prepared, association = self._prepare_result(result)
+            for prepared, association in self._prepare_native_media_cards(results):
                 if prepared.media_type == "tv":
-                    medias.append(self._chain_media_info(prepared, association, season_only=True))
+                    medias.append(self._sdk_media_info(prepared, association, season_only=True))
                 else:
-                    medias.append(self._chain_media_info(prepared, association))
+                    medias.append(self._sdk_media_info(prepared, association))
             return medias
         except Exception as exc:
             self._logger.warning("LunaTV 全局媒体搜索失败：%s", exc)
@@ -6788,12 +8295,18 @@ class LunaTVSource(_PluginBase):
     def _decode_resource_token(content: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(content, str) or not content.startswith("magnet:"):
             return None
-        encoded = (urllib.parse.parse_qs(urllib.parse.urlparse(content).query).get("x.lunatv") or [""])[0]
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(content).query)
+        encoded = (query.get("x.lunatv") or [""])[0]
+        digest = (query.get("xt") or [""])[0]
         if not encoded:
             return None
         try:
             encoded += "=" * (-len(encoded) % 4)
-            payload = json.loads(base64.urlsafe_b64decode(encoded.encode("ascii")).decode("utf-8"))
+            raw = base64.urlsafe_b64decode(encoded.encode("ascii"))
+            expected = f"urn:btih:{hashlib.sha1(raw).hexdigest()}"
+            if not hmac.compare_digest(digest.casefold(), expected):
+                return None
+            payload = json.loads(raw.decode("utf-8"))
             return payload if isinstance(payload, dict) else None
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
             return None
@@ -6803,6 +8316,7 @@ class LunaTVSource(_PluginBase):
         search_query: str,
         results: List[CmsResult],
         mtype: Any = None,
+        media_year: Any = None,
     ) -> CmsResult:
         """Build one TMDB lookup context for an entire CMS resource search.
 
@@ -6837,7 +8351,7 @@ class LunaTVSource(_PluginBase):
             source_name="",
             vod_id="",
             title=normalize_search_title(search_query),
-            year=first.year if first else "",
+            year=str(media_year or (first.year if first else "")).strip(),
             media_type=media_type,
             remark="",
         )
@@ -6863,7 +8377,7 @@ class LunaTVSource(_PluginBase):
             if cached and now - cached[0] < (3600 if cached[1] else 300):
                 return cached[1]
         try:
-            timeout = min(max(float(self._config.get("request_timeout") or 6), 3.0), 6.0)
+            timeout = min(max(self._request_timeout(), 3.0), 6.0)
         except (TypeError, ValueError):
             timeout = 8.0
         height = probe_stream_height(
@@ -6966,164 +8480,6 @@ class LunaTVSource(_PluginBase):
             "",
         )
 
-    def _source_fallback_enabled(self) -> bool:
-        """是否启用「下载失败自动换源」（仅 source_strategy="first" 下有实际意义）。"""
-        value = self._config.get("source_fallback")
-        if value is None:
-            # 旧配置没有该键：跟随默认值（开启）。
-            return True
-        if isinstance(value, str):
-            return value.strip().lower() not in {"0", "false", "off", "no", ""}
-        return bool(value)
-
-    def _fallback_max_sources(self) -> int:
-        """单个任务最多额外尝试几个备选资源站（0 = 不换源）。"""
-        try:
-            value = int(self._config.get("fallback_max_sources"))
-        except (TypeError, ValueError):
-            value = DEFAULT_FALLBACK_MAX_SOURCES
-        return max(MIN_FALLBACK_MAX_SOURCES, min(value, MAX_FALLBACK_MAX_SOURCES))
-
-    def _stall_timeout_minutes(self) -> float:
-        """进度静止多久判定为卡住（0 = 关闭看门狗）。
-
-        看门狗只影响「下载中一直不动」的任务；真正失败的换源由
-        ``source_fallback`` 独立控制，两者互不干扰。
-        """
-        try:
-            value = float(self._config.get("stall_timeout_minutes"))
-        except (TypeError, ValueError):
-            value = DEFAULT_STALL_TIMEOUT_MINUTES
-        if value != value:  # NaN
-            value = DEFAULT_STALL_TIMEOUT_MINUTES
-        return max(
-            float(MIN_STALL_TIMEOUT_MINUTES),
-            min(value, float(MAX_STALL_TIMEOUT_MINUTES)),
-        )
-
-    def _filter_live_urls(self, urls: List[str]) -> List[str]:
-        """探针筛选「活链」：仅保留可用（高度 > 0）的播放地址，去重保序。
-
-        入队时为备选源挑活链用——避免第一跳就撞上 404/403 死链。
-        探针异常时返回空（保守：宁可保留原候选由运行时兜底）。
-        """
-        seen: set[str] = set()
-        uniq: List[str] = []
-        for raw in urls or []:
-            url = str(raw or "").strip()
-            if url and url not in seen:
-                seen.add(url)
-                uniq.append(url)
-        if not uniq:
-            return []
-        try:
-            heights = self._probe_resource_urls(uniq)
-        except Exception:
-            return []
-        return [url for url, height in heights.items() if height > 0]
-
-    def _resolve_fallback_sources(self, task: DownloadTask) -> List[str]:
-        """失败换源时，跨**所有**源重新搜索本集 (season, episode) 的可用播放地址。
-
-        返回经过 ``_probe_resource_urls`` 验证为「活链」（可用）的候选 URL，
-        按质量降序、截断到 ``fallback_max_sources``。调用方会剔除已在
-        ``failed_urls`` / 当前 url 中的地址。
-
-        设计要点：
-        - 仅在 ``source_strategy="first"`` 下有实际意义（``all`` 本身多源并行）。
-        - 网络异常或找不到时返回空列表，**绝不抛异常**——退化为原有终态逻辑。
-        - 不做任何持久化写入，纯查询 + 探针。
-        """
-        if not self._source_fallback_enabled():
-            return []
-        if str(self._config.get("source_strategy") or "first") == "all":
-            return []
-        try:
-            client = self._client()
-            normalized, _ = (self._ai or AiTitleNormalizer(False)).normalize(
-                task.title,
-                str(getattr(task, "year", "") or ""),
-                getattr(task, "media_type", ""),
-            )
-            query = normalized or task.title
-            results = client.search(
-                query,
-                expand_tv_episode_rows=True,
-                max_workers=8,
-            )
-            results = list(
-                self._filter_currently_searchable_results(results, client)
-            )
-            target_season = int(getattr(task, "season", 0) or 0)
-            target_episode = int(getattr(task, "episode", 0) or 0)
-            collected: List[str] = []
-            for raw_result in results:
-                prepared, _association = self._prepare_result(raw_result)
-                rtitle = str(getattr(prepared, "title", "") or "")
-                # 只接受指向同一部剧的结果，避免同名串台。
-                if task.title and task.title not in rtitle and rtitle not in task.title:
-                    continue
-                for ep in getattr(prepared, "episodes", ()) or ():
-                    try:
-                        if int(getattr(ep, "season", 0) or 0) != target_season:
-                            continue
-                        if int(getattr(ep, "episode", 0) or 0) != target_episode:
-                            continue
-                    except (TypeError, ValueError):
-                        continue
-                    url = str(getattr(ep, "url", "") or "").strip()
-                    if url:
-                        collected.append(url)
-            if not collected:
-                return []
-            heights = self._probe_resource_urls(collected)
-            live = sorted(
-                ((h, u) for u, h in heights.items() if h > 0),
-                key=lambda item: -item[0],
-            )
-            if not live:
-                return []
-            return [url for _, url in live[: self._fallback_max_sources()]]
-        except Exception as exc:
-            self._logger.warning(
-                "LunaTV 换源搜索失败 title=%s S%dE%d error=%s",
-                task.title,
-                int(getattr(task, "season", 0) or 0),
-                int(getattr(task, "episode", 0) or 0),
-                exc,
-            )
-            return []
-
-    def _collect_episode_candidates(
-        self,
-        matching_results: List[Tuple[CmsResult, Dict[str, Any]]],
-        *,
-        season: int,
-    ) -> Dict[Tuple[int, int], List[str]]:
-        """把每一集在**全部**匹配源上的播放地址，按排名顺序收集成候选表。
-
-        必须在 ``matching_results[:1]`` 截断【之前】调用 —— 截断后只剩排名
-        第一的那个源，备选地址会在截断处被永久丢弃，后续无从换源。
-
-        :return: {(season, episode): [url, ...]}，同址去重并保持首次出现顺序。
-        """
-        table: Dict[Tuple[int, int], List[str]] = {}
-        for result, _association in matching_results:
-            for episode in getattr(result, "episodes", ()) or ():
-                if season > 0 and episode.season != season:
-                    continue
-                url = str(getattr(episode, "url", "") or "").strip()
-                if not url:
-                    continue
-                try:
-                    key = (int(episode.season), int(episode.episode))
-                except (TypeError, ValueError):
-                    continue
-                bucket = table.setdefault(key, [])
-                if url not in bucket:
-                    bucket.append(url)
-        return table
-
     def _rank_subscription_results(
         self,
         results: List[Tuple[CmsResult, Dict[str, Any]]],
@@ -7192,6 +8548,39 @@ class LunaTVSource(_PluginBase):
         )
         return [item for _, item in ranked]
 
+    def _subscription_source_candidates(
+        self,
+        results: List[Tuple[CmsResult, Dict[str, Any]]],
+        *,
+        season: int,
+        episode: int,
+        current_url: str,
+    ) -> List[Dict[str, str]]:
+        """Return one alternate URL per ranked source for one subscription episode."""
+        candidates: List[Dict[str, str]] = []
+        for result, _association in results:
+            matching = []
+            for item in result.episodes:
+                if not item.url:
+                    continue
+                if result.media_type == "tv":
+                    if season > 0 and int(item.season) != season:
+                        continue
+                    if int(item.episode) != episode:
+                        continue
+                elif episode != 1:
+                    continue
+                matching.append(item)
+            candidates.extend(
+                {
+                    "url": item.url,
+                    "source_key": result.source_key,
+                    "source_name": result.source_name or "",
+                }
+                for item in matching
+            )
+        return normalize_source_candidates(candidates, current_url=current_url)
+
     def _resource_torrents(
         self,
         keyword: str,
@@ -7201,6 +8590,7 @@ class LunaTVSource(_PluginBase):
         target_media_id: Optional[str] = None,
         target_media_title: Optional[str] = None,
         target_media_year: Optional[Any] = None,
+        classification_snapshot: Optional[Dict[str, Any]] = None,
     ) -> List[Any]:
         """把 CMS m3u8 条目投影为 MoviePilot 原生 TorrentInfo。"""
         torrent_info_type = _HostTorrentInfo or (
@@ -7260,6 +8650,24 @@ class LunaTVSource(_PluginBase):
         target_media_year_value = (
             str(target_media_year).strip() if target_media_year is not None else ""
         )
+        classification_snapshot = (
+            dict(classification_snapshot)
+            if isinstance(classification_snapshot, dict)
+            else {}
+        )
+        if target_media_source_value is not None:
+            classification_snapshot.setdefault(
+                "media_source", target_media_source_value
+            )
+        if target_media_id_value:
+            classification_snapshot.setdefault("media_id", target_media_id_value)
+        classification_key = json.dumps(
+            classification_snapshot,
+            ensure_ascii=False,
+            sort_keys=True,
+            default=str,
+            separators=(",", ":"),
+        )
         use_target_media_identity = (
             requested_media_type in {"movie", "tv"}
             and target_media_source_value is not None
@@ -7275,6 +8683,7 @@ class LunaTVSource(_PluginBase):
                     target_media_id_value or "",
                     target_media_title_value,
                     target_media_year_value,
+                    classification_key,
                     str(source_health_revision),
                 )
             )
@@ -7337,6 +8746,7 @@ class LunaTVSource(_PluginBase):
         if requested_media_type:
             search_kwargs["media_type_filter"] = requested_media_type
         results = client.search(search_query, **search_kwargs)
+        results = infer_tv_seasons(results)
         completed_sources = progress_state["finished"] or source_count
         total_sources = progress_state["total"] or source_count
         on_progress(
@@ -7356,6 +8766,31 @@ class LunaTVSource(_PluginBase):
                     if str(title or "").strip()
                 )
             )
+            target_tv_has_season_family = False
+            if requested_media_type == "tv":
+                # Keep the premiere-year check for an ordinary same-title
+                # result, but relax it when the returned rows already contain
+                # multiple explicit seasons. In that case later CMS rows may
+                # carry their own release years and belong to the same native
+                # TV identity.
+                title_matches = [
+                    result
+                    for result in results
+                    if any(
+                        self._subscription_result_matches(
+                            result,
+                            {},
+                            title=title,
+                            year="",
+                            identity_source="",
+                            identity_id="",
+                        )
+                        for title in match_titles
+                    )
+                ]
+                target_tv_has_season_family = (
+                    len(_explicit_tv_season_numbers(title_matches)) >= 2
+                )
             results = [
                 result
                 for result in results
@@ -7365,7 +8800,15 @@ class LunaTVSource(_PluginBase):
                         result,
                         {},
                         title=title,
-                        year=target_media_year_value,
+                        # The selected native TV identity is authoritative.
+                        # CMS providers commonly put each season's release
+                        # year on its own row, so the series premiere year
+                        # must not discard later seasons before aggregation.
+                        year=(
+                            ""
+                            if target_tv_has_season_family
+                            else target_media_year_value
+                        ),
                         identity_source="",
                         identity_id="",
                     )
@@ -7379,10 +8822,21 @@ class LunaTVSource(_PluginBase):
         association: Dict[str, Any] = {}
         association_context: Optional[CmsResult] = None
         association_match_titles: Tuple[str, ...] = ()
+        association_tv_has_season_family = False
+        association_duplicate_urls: set[str] = set()
         if results and not (
             requested_media_type == "movie" and use_target_media_identity
         ):
-            association_context = self._resource_search_context(search_query, results, mtype)
+            association_context = self._resource_search_context(
+                target_media_title_value or search_query,
+                results,
+                mtype,
+                media_year=(
+                    target_media_year_value
+                    if use_target_media_identity and requested_media_type == "tv"
+                    else None
+                ),
+            )
             association_match_titles = tuple(
                 dict.fromkeys(
                     title
@@ -7394,6 +8848,34 @@ class LunaTVSource(_PluginBase):
                 association_context,
                 include_candidates=False,
             )
+            association_title_matches = [
+                result
+                for result in results
+                if result.media_type == association_context.media_type
+                and any(
+                    self._subscription_result_matches(
+                        result,
+                        {},
+                        title=title,
+                        year="",
+                        identity_source="",
+                        identity_id="",
+                    )
+                    for title in association_match_titles
+                )
+            ]
+            if association_context.media_type == "tv":
+                association_tv_has_season_family = (
+                    len(_explicit_tv_season_numbers(association_title_matches)) >= 2
+                )
+            url_counts: Dict[str, int] = {}
+            for result in association_title_matches:
+                for episode in result.episodes:
+                    if episode.url:
+                        url_counts[episode.url] = url_counts.get(episode.url, 0) + 1
+            association_duplicate_urls = {
+                url for url, count in url_counts.items() if count > 1
+            }
         # TV resources are presented as one native download item per
         # source/season.  The enclosure carries the ordered episode list and
         # ``download`` expands it back into the plugin's download queue.  This
@@ -7412,7 +8894,7 @@ class LunaTVSource(_PluginBase):
             canonical_title: str,
             canonical_year: str,
         ) -> Dict[str, Any]:
-            return {
+            payload = {
                 "url": episode.url,
                 "title": canonical_title,
                 "year": canonical_year,
@@ -7427,10 +8909,13 @@ class LunaTVSource(_PluginBase):
                 "host_media_source": host_media_source,
                 "host_media_id": host_media_id,
             }
+            if classification_snapshot:
+                payload["classification"] = dict(classification_snapshot)
+            return payload
 
         for result in results:
             result_association = association
-            if not use_target_media_identity and not (
+            association_title_match = bool(
                 association_context
                 and result.media_type == association_context.media_type
                 and any(
@@ -7438,16 +8923,44 @@ class LunaTVSource(_PluginBase):
                         result,
                         {},
                         title=title,
-                        year=str(
-                            association.get("year") or association_context.year
-                            if association.get("status") == "matched"
-                            else association_context.year
+                        year="",
+                        identity_source="",
+                        identity_id="",
+                    )
+                    for title in association_match_titles
+                )
+            )
+            association_year_match = bool(
+                association_title_match
+                and any(
+                    self._subscription_result_matches(
+                        result,
+                        {},
+                        title=title,
+                        year=(
+                            ""
+                            if association_tv_has_season_family
+                            else str(
+                                association.get("year")
+                                or association_context.year
+                            )
                         ),
                         identity_source="",
                         identity_id="",
                     )
                     for title in association_match_titles
                 )
+            )
+            duplicate_asset_match = bool(
+                association_title_match
+                and any(
+                    episode.url in association_duplicate_urls
+                    for episode in result.episodes
+                    if episode.url
+                )
+            )
+            if not use_target_media_identity and not (
+                association_year_match or duplicate_asset_match
             ):
                 result_association = {}
             result = self._apply_resource_association(result, result_association)
@@ -7517,8 +9030,8 @@ class LunaTVSource(_PluginBase):
                     group_key = (
                         result.source_key,
                         result.source_name,
-                        normalize_media_title(result.title),
-                        result.year,
+                        group_title,
+                        group_year,
                         season,
                         season_variant,
                     )
@@ -7637,6 +9150,72 @@ class LunaTVSource(_PluginBase):
             group["resolution_probed_episode_count"] = len(probed_episodes)
             group["resolution_probed_episodes"] = probed_episodes
 
+        # A selected resource keeps the other matching URLs as ordered
+        # candidates. The queue consumes these only after the current URL
+        # fails, so a manual source selection still remains the first choice.
+        candidate_pool: Dict[Tuple[Any, ...], List[Tuple[int, int, Dict[str, str]]]] = {}
+        candidate_seen: set[Tuple[Tuple[Any, ...], str]] = set()
+        candidate_order = 0
+
+        def add_candidate(entry: Dict[str, Any], height: int) -> None:
+            nonlocal candidate_order
+            url = str(entry.get("url") or "").strip()
+            if not url:
+                return
+            key = _source_candidate_media_key(entry)
+            url_key = url
+            dedupe_key = (key, url_key)
+            if dedupe_key in candidate_seen:
+                return
+            candidate_seen.add(dedupe_key)
+            candidate_pool.setdefault(key, []).append(
+                (
+                    -max(0, int(height or 0)),
+                    candidate_order,
+                    {
+                        "url": url,
+                        "source_key": str(entry.get("source_key") or "").strip(),
+                        "source_name": str(entry.get("source_name") or "").strip(),
+                    },
+                )
+            )
+            candidate_order += 1
+
+        for group in group_rows:
+            group_episodes = group["sorted_episodes"]
+            if not group_episodes:
+                continue
+            info_media_source = group["host_media_source"]
+            info_media_id = group["host_media_id"]
+            if group_episodes[0]["media_type"] == "tv" and use_target_media_identity:
+                info_media_source = target_media_source_value
+                info_media_id = target_media_id_value
+            for episode in group["episodes"]:
+                episode["title"] = str(group["title"] or episode.get("title") or "")
+                episode["year"] = str(group["year"] or episode.get("year") or "")
+                episode["host_media_source"] = info_media_source
+                episode["host_media_id"] = info_media_id
+                add_candidate(
+                    episode,
+                    quality_heights.get(
+                        str(episode.get("url") or ""),
+                        int(episode.get("resolution_height") or 0),
+                    ),
+                )
+        for row in single_rows:
+            add_candidate(
+                row["payload"],
+                quality_heights.get(row["probe_url"], 0),
+            )
+
+        def attach_candidates(entry: Dict[str, Any]) -> None:
+            key = _source_candidate_media_key(entry)
+            alternatives = sorted(candidate_pool.get(key, ()))
+            entry["source_candidates"] = normalize_source_candidates(
+                [item[2] for item in alternatives],
+                current_url=str(entry.get("url") or ""),
+            )
+
         torrents: List[Any] = []
         torrent_heights: Dict[int, int] = {}
         for group in group_rows:
@@ -7700,6 +9279,9 @@ class LunaTVSource(_PluginBase):
             payload["year"] = canonical_year
             payload["host_media_source"] = info_media_source
             payload["host_media_id"] = info_media_id
+            for episode_payload in group_episodes:
+                attach_candidates(episode_payload)
+            attach_candidates(payload)
             payload["latency_ms"] = latency_ms
             payload["page_url"] = group["page_url"]
             payload["episode_count"] = count
@@ -7728,6 +9310,7 @@ class LunaTVSource(_PluginBase):
             payload = row["payload"]
             if payload["media_type"] == "tv":
                 continue
+            attach_candidates(payload)
             height = quality_heights.get(row["probe_url"], 0)
             quality = stream_quality_label(height)
             payload["resolution"] = quality
@@ -7737,20 +9320,19 @@ class LunaTVSource(_PluginBase):
                 title = f"{title} ({row['year']})"
             if payload["media_type"] == "tv":
                 title = f"{title} S{int(payload['season']):02d}E{int(payload['episode']):02d}"
-            title = f"{title} · {quality}"
             latency_ms = self._probe_latency_ms(row["probe_url"]) if height > 0 else 0
             payload["latency_ms"] = latency_ms
             payload["page_url"] = row["page_url"]
             payload["episode_count"] = 1
             site_name = f"{row['site_name']} · {quality}"
-            labels = ["LunaTV", "m3u8"]
+            labels = ["LunaTV", "m3u8", quality]
             if latency_ms:
                 site_name = f"{site_name} · {latency_ms}ms"
                 labels.append(f"{latency_ms}ms")
             torrents.append(build_torrent(
                 site_name=site_name,
                 title=title,
-                description=f"LunaTV · {quality} · m3u8",
+                description="LunaTV · m3u8",
                 media_source=payload["host_media_source"],
                 media_id=payload["host_media_id"],
                 enclosure=self._resource_token(payload),
@@ -7796,30 +9378,46 @@ class LunaTVSource(_PluginBase):
         media_id: Optional[str] = None,
         media_title: Optional[str] = None,
         media_year: Optional[Any] = None,
-        **_: Any,
+        media: Any = None,
+        media_info: Any = None,
+        context: Any = None,
+        classification: Any = None,
+        **kwargs: Any,
     ) -> List[Any]:
         """参与每次原生站点搜索；固定站点名使多站点调用结果可由宿主去重。"""
         del site
         if not self._enabled or int(page or 0) > 0 or not str(keyword or "").strip():
             return []
         try:
+            classification_snapshot = self._classification_from_context(
+                media,
+                media_info,
+                context,
+                explicit=classification
+                or kwargs.get("classification_info")
+                or kwargs.get("media_classification"),
+                media_source=media_source,
+                media_id=media_id,
+            )
+            resource_kwargs: Dict[str, Any] = {
+                "target_media_source": media_source,
+                "target_media_id": media_id,
+                "target_media_title": media_title,
+                "target_media_year": media_year,
+            }
+            if classification_snapshot:
+                resource_kwargs["classification_snapshot"] = classification_snapshot
             if progress_callback is None:
                 return self._resource_torrents(
                     str(keyword).strip(),
                     mtype=mtype,
-                    target_media_source=media_source,
-                    target_media_id=media_id,
-                    target_media_title=media_title,
-                    target_media_year=media_year,
+                    **resource_kwargs,
                 )
             return self._resource_torrents(
                 str(keyword).strip(),
                 mtype=mtype,
                 progress_callback=progress_callback,
-                target_media_source=media_source,
-                target_media_id=media_id,
-                target_media_title=media_title,
-                target_media_year=media_year,
+                **resource_kwargs,
             )
         except Exception as exc:
             self._logger.warning("LunaTV 原生资源搜索失败：%s", exc)
@@ -7841,12 +9439,40 @@ class LunaTVSource(_PluginBase):
         category: Optional[str] = None,
         label: Optional[str] = None,
         downloader: Optional[str] = None,
-        **_: Any,
+        media: Any = None,
+        media_info: Any = None,
+        classification: Any = None,
+        **kwargs: Any,
     ) -> Optional[Tuple[Optional[str], Optional[str], Optional[str], str]]:
         """接管带 LunaTV 标记的原生下载，转入插件持久化下载队列。"""
         payload = self._decode_resource_token(content)
         if payload is None:
             return None
+        token_classification = payload.get("classification")
+        token_classification_source = (
+            token_classification.get("media_source")
+            if isinstance(token_classification, dict)
+            else None
+        )
+        token_classification_id = (
+            token_classification.get("media_id")
+            if isinstance(token_classification, dict)
+            else None
+        )
+        classification_snapshot = self._classification_from_context(
+            media,
+            media_info,
+            kwargs.get("context"),
+            explicit=classification
+            or kwargs.get("classification_info")
+            or kwargs.get("media_classification"),
+            media_source=payload.get("host_media_source") or token_classification_source,
+            media_id=payload.get("host_media_id") or token_classification_id,
+        )
+        if isinstance(token_classification, dict):
+            merged_classification = dict(token_classification)
+            merged_classification.update(classification_snapshot)
+            classification_snapshot = merged_classification
         # MoviePilot 会优先传入全局或站点下载器；LunaTV 资源令牌才是
         # 接管依据，不能让该默认值将其转交给其他下载器。
         del cookie, category, label, downloader
@@ -7861,6 +9487,29 @@ class LunaTVSource(_PluginBase):
             return "LunaTVSource", None, None, "LunaTV 下载参数无效"
         raw_episodes = episodes if isinstance(episodes, list) else payload.get("episodes")
         entries = raw_episodes if isinstance(raw_episodes, list) and raw_episodes else [payload]
+        canonical_tv_year = ""
+        payload_media_type = _media_type_value(payload.get("media_type"))
+        payload_title = str(payload.get("title") or "").strip()
+        if (
+            payload_media_type == "tv"
+            and payload_title
+            and not str(payload.get("host_media_id") or "").strip()
+        ):
+            association = self._associate_tmdb(
+                CmsResult(
+                    source_key=str(payload.get("source_key") or "").strip()
+                    or PLUGIN_MEDIA_SOURCE,
+                    source_name=str(payload.get("source_name") or ""),
+                    vod_id=str(payload.get("media_id") or "").split(":", 1)[-1],
+                    title=payload_title,
+                    year=str(payload.get("year") or ""),
+                    media_type="tv",
+                    remark="",
+                ),
+                include_candidates=False,
+            )
+            if association.get("status") == "matched":
+                canonical_tv_year = str(association.get("year") or "").strip()
         enqueued_ids: List[str] = []
         duplicate_count = 0
         invalid_count = 0
@@ -7873,19 +9522,30 @@ class LunaTVSource(_PluginBase):
             if entry_parsed.scheme not in {"http", "https"} or not entry_parsed.netloc:
                 invalid_count += 1
                 continue
-            try:
-                season_value = entry.get("season")
-                season = int(season_value) if season_value not in (None, "") else 1
-                episode_number = int(entry.get("episode") or 1)
-            except (TypeError, ValueError):
+            season, season_invalid = _episode_number(
+                entry.get("season"),
+                default=1,
+                minimum=0,
+            )
+            episode_number, episode_invalid = _episode_number(
+                entry.get("episode"),
+                default=1,
+                minimum=1,
+            )
+            if (
+                season_invalid
+                or episode_invalid
+                or season is None
+                or episode_number is None
+            ):
                 invalid_count += 1
                 continue
             episode = CmsEpisode(
-                season=max(0, season),
-                episode=max(1, episode_number),
+                season=season,
+                episode=episode_number,
                 label=str(entry.get("label") or ""),
                 url=entry_url,
-                season_known=bool(entry.get("season_known", True)),
+                season_known=_bool(entry.get("season_known", True), True),
             )
             resource_identity = str(entry.get("media_id") or payload.get("media_id") or "").strip()
             source_key = str(entry.get("source_key") or payload.get("source_key") or "").strip()
@@ -7895,7 +9555,13 @@ class LunaTVSource(_PluginBase):
             task = DownloadTask.from_episode(
                 episode,
                 title=normalize_media_title(str(entry.get("title") or payload.get("title") or "未命名")),
-                year=str(entry.get("year") or payload.get("year") or ""),
+                year=(
+                    canonical_tv_year
+                    if canonical_tv_year
+                    and _media_type_value(entry.get("media_type") or payload.get("media_type"))
+                    == "tv"
+                    else str(entry.get("year") or payload.get("year") or "")
+                ),
                 media_type=_media_type_value(entry.get("media_type") or payload.get("media_type")),
                 root=root,
                 mode=str(self._config.get("mode") or "download"),
@@ -7905,15 +9571,39 @@ class LunaTVSource(_PluginBase):
                 media_source=source_key,
                 media_id=resource_identity or "native",
             )
+            candidate_value = (
+                entry["source_candidates"]
+                if "source_candidates" in entry
+                else payload.get("source_candidates")
+            )
+            task.source_candidates = normalize_source_candidates(
+                candidate_value,
+                current_url=entry_url,
+            )
+            entry_classification = entry.get("classification")
+            task_classification = dict(classification_snapshot)
+            if isinstance(entry_classification, dict):
+                task_classification.update(entry_classification)
             task.host_media_source = _coerce_media_identity_source(
-                entry.get("host_media_source") or payload.get("host_media_source")
+                entry.get("host_media_source")
+                or payload.get("host_media_source")
+                or task_classification.get("media_source")
             )
             task.host_media_id = str(
                 entry.get("host_media_id")
                 or payload.get("host_media_id")
+                or task_classification.get("media_id")
                 or resource_identity
                 or "native"
             ).strip()
+            self._apply_task_classification(
+                task,
+                self._classification_for_identity(
+                    task_classification,
+                    task.host_media_source or getattr(task, "media_source", task.source_key),
+                    task.host_media_id or task.media_id,
+                ),
+            )
             if queue.enqueue(task):
                 enqueued_ids.append(task.task_id)
             else:
@@ -7960,10 +9650,10 @@ class LunaTVSource(_PluginBase):
             if not result:
                 return None
             result, association = self._prepare_result(result)
-            # 原生详情页需要统一 MediaInfo 的完整展示字段；仅返回 SDK 最小对象
-            # 会导致自定义来源详情页无法渲染。识别链下游会调用 to_dict()，
-            # 必须返回 domain 版（_chain_media_info），不能返回 schema 版。
-            return self._chain_media_info(result, association)
+            # 原生详情页需要完整展示字段，识别链需要领域 MediaInfo：
+            # 只返回最小对象会让详情页无法渲染，返回 schema 会让宿主分类链缺少
+            # 领域方法（如 set_library_category）而中断整理。
+            return self._sdk_media_info(result, association)
         except Exception as exc:
             self._logger.debug("LunaTV 原生识别失败：%s", exc)
             return None

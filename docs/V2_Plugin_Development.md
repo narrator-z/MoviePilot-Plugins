@@ -1,4 +1,8 @@
-# MoviePilot V2 插件开发指南（更新版）
+# MoviePilot V2 插件开发指南（历史版本）
+
+> **说明**：本文仅作 V2 历史实现参考，部分示例与当前宿主版本已不一致。
+> 新插件与 V3 专用实现请从 [MoviePilot 插件开发指南（V3）](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/Plugin_Development.md) 开始；
+> V2 迁移差异见 [V2 插件迁移到 V3](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/V3_Plugin_Adaptation.md)。
 
 本指南详细介绍了如何开发适用于 MoviePilot V2 版本的插件，并实现插件的多版本兼容性，同时包括了服务封装类的使用示例，帮助开发者快速升级插件至 V2 版本。
 

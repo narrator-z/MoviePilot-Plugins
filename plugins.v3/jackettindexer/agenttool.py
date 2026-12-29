@@ -8,7 +8,7 @@ from typing import Optional, Type
 from pydantic import BaseModel
 
 from app.agent.tools.base import MoviePilotTool
-from app.sdk.plugins import PluginManager
+from app.sdk.plugin import PluginManager
 
 from .schemas import SearchTorrentsToolInput, ListIndexersToolInput
 

@@ -7,6 +7,7 @@
     "icon": "Jackett_A.png",
     "author": "narrator-z",
     "level": 1,
+    "v3": false,
     "history": {
       "v6.0.3": "版本与 v3 对齐。本次修复落在 v3 侧（torznab 请求漏带 Jackett 会话 cookie，导致开启 Admin password 后搜索恒空），v2 侧代码本就正确，无功能变更。",
       "v6.0.2": "同步清单版本号与插件代码内的 plugin_version（此前清单停留在 6.0.1、代码已是 6.0.2，双字段不一致会导致市场反复提示更新）",
@@ -28,6 +29,7 @@
     "icon": "Qbittorrent_A.png",
     "author": "narrator-z",
     "level": 1,
+    "v3": false,
     "history": {
       "v1.1.3": "异常态立即清理：error / missingFiles / unknown 僵尸种子不再走重试观察窗口，一经发现立即停止并清理（订阅源顺带重搜）；活跃卡顿按有无做种人分流——无做种人直接换源/清理（跳过 30min×重试的空等），有做种人仍先降级排尾重试、达上限再换源；v2/v3 逐行对齐",
       "v1.1.2": "异常态（error / missingFiles / unknown）纳入接管：这类种子不会自己恢复、常年停在 0%，此前因不在活跃状态集内而永远无人处理（僵尸任务）；通知文案区分「异常状态」；已完成做种(stoppedup)仍不误伤",
@@ -48,6 +50,7 @@
     "icon": "chinesesubfinder.png",
     "author": "narrator-z",
     "level": 1,
+    "v3": false,
     "history": {
       "v6.0.2": "修复两类报错：① Warning「发送通知失败：Notification channel 校验失败」——fork 将 post_message 签名改为拆传 channel/mtype/title 后，插件仍按旧式传 Notification 对象（被当成 channel 触发枚举校验），改为关键字拆传；② ERROR「调用 API 失败 HTTP 500：open ... .nfo: no such file or directory」——实为入库瞬间 Emby/Jellyfin 尚未生成 .nfo 的时序竞态，改为后台线程调用并对 5xx/网络异常做最多 5 次（间隔 20s）重试，重试成功即静默，仅硬错误(鉴权/路径/参数)或重试耗尽才上报",
       "v6.0.1": "修复“没生效且无日志”：TransferInfo 在 v2.15.x 无 is_bluray/target_path 字段导致属性访问崩溃或静默失败；改为从 target_item/file_list_new 推导目标路径、按 BDMV 判定蓝光；并在每个静默关卡加可见日志，便于排查",
@@ -63,6 +66,7 @@
     "icon": "Prowlarr.png",
     "author": "narrator-z",
     "level": 1,
+    "v3": false,
     "history": {
       "v6.0.0": "抬升主版本号至 6.x，避免被官方 jxxghp 同名插件按版本去重覆盖，确保本修复版在插件市场胜出",
       "v1.4": "更新作者信息",
@@ -81,6 +85,7 @@
     "icon": "neodb.png",
     "author": "narrator-z",
     "level": 1,
+    "v3": false,
     "history": {
       "v1.0.4": "详情页增强：点击 NeoDB 条目时拉取演职员（公开 credit 端点）填入演员表（无需令牌）；新增可选「NeoDB 访问令牌」配置项，填入 OAuth2 Bearer Token 后解锁「相似推荐」，因 MoviePilot 详情页 API 无 recommend 字段，相似推荐以文本块注入详情页简介区显示。",
       "v1.0.3": "丰富探索页筛选器（对标 IMDb/豆瓣）：新增「榜单」排序（热门/高分/最多评分/按标题）与「评分」阈值筛选（全部/8分+/7分+/6分+），保留分类(电影/剧集/动画)、类型子筛选与关键词搜索。注：NeoDB 公开 API 仅提供单一 trending 浏览流（无独立排行榜/最新端点，列表不含年代/类型标签），故 genre/地区/年代筛选暂不可行，已写入插件说明。",
@@ -97,6 +102,7 @@
     "icon": "Jackett_A.png",
     "author": "narrator-z",
     "level": 1,
+    "v3": false,
     "history": {
       "v6.1.0": "版本抬升至 6.1.0，与已安装的 JackettExtend（6.0.2）在版本号上拉开距离，避免两个不同插件被混淆：JackettExtend 用于扩展 MoviePilot 检索以支持 Jackett 站点，本插件用于把 Jackett索引器接入 Torznab 搜索。功能无变化。",
       "v6.0.1": "修正市场索引署名：作者由 Claude 改为仓库维护者 narrator-z，与其余插件保持一致，便于按作者检索；同步调整插件内域名占位符模板以匹配新署名，索引器域名生成逻辑与已注册站点不受影响。",

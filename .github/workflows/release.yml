@@ -58,7 +58,7 @@ jobs:
         run: |
           BASE="$(basename "$DIR")"
           ZIP="${BASE,,}_v${VER}.zip"
-          (cd "$(dirname "$DIR")" && zip -qr "${GITHUB_WORKSPACE}/${ZIP}" "$BASE")
+          (cd "$(dirname "$DIR")" && zip -qr "${GITHUB_WORKSPACE}/${ZIP}" "$BASE" -x "*/__pycache__/*" -x "*.pyc")
           echo "ZIP=${ZIP}" >> "$GITHUB_ENV"
       - name: Publish release
         env:

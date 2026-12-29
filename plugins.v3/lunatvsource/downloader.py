@@ -20,7 +20,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
-from .cms import _fetch_public_url, _request_public_url, probe_stream_height
+from .cms import (
+    _fetch_public_url,
+    _request_public_url,
+    probe_stream_height,
+)
 
 from .m3u8_engine import (
     M3U8EngineCancelled,
@@ -29,6 +33,7 @@ from .m3u8_engine import (
     N_M3U8DL_RE_VERSION,
     N_m3u8DLEngine,
 )
+from .proxy import ProxyResponseError, ProxySpec, parse_proxy_url
 from .naming import media_path
 
 
@@ -50,6 +55,7 @@ _HLS_PLAYLIST_TOTAL_BYTES = 8 * 1024 * 1024
 _HLS_PLAYLIST_MAX_COUNT = 32
 _HLS_PLAYLIST_MAX_DEPTH = 4
 _HLS_PREPARE_TIMEOUT_SECONDS = 60.0
+MAX_SOURCE_CANDIDATES = 8
 
 
 def _regular_file_size(value: str) -> int:
@@ -87,6 +93,77 @@ def _redact_error_urls(value: object) -> str:
     return _ERROR_URL_RE.sub(redact, str(value or ""))
 
 
+def _source_url_key(value: object) -> str:
+    """Build a stable de-duplication key without changing the playable URL."""
+    try:
+        parsed = urllib.parse.urlsplit(str(value or "").strip())
+    except ValueError:
+        return ""
+    if parsed.scheme.casefold() not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return urllib.parse.urlunsplit(
+        (
+            parsed.scheme.casefold(),
+            parsed.netloc.casefold(),
+            parsed.path,
+            parsed.query,
+            "",
+        )
+    )
+
+
+def normalize_source_candidates(
+    value: object,
+    *,
+    current_url: str = "",
+) -> List[Dict[str, str]]:
+    """Keep a small, validated, JSON-safe list of alternate source URLs."""
+    if not isinstance(value, list):
+        return []
+    current_key = _source_url_key(current_url)
+    seen: set[str] = set()
+    candidates: List[Dict[str, str]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url")
+        if not isinstance(url, str):
+            continue
+        url = url.strip()
+        url_key = _source_url_key(url)
+        if not url_key or url_key == current_key or url_key in seen:
+            continue
+        source_key = item.get("source_key", "")
+        source_name = item.get("source_name", "")
+        if source_key is None:
+            source_key = ""
+        if source_name is None:
+            source_name = ""
+        if not isinstance(source_key, str) or not isinstance(source_name, str):
+            continue
+        seen.add(url_key)
+        candidates.append(
+            {
+                "url": url,
+                "source_key": source_key.strip(),
+                "source_name": source_name.strip(),
+            }
+        )
+        if len(candidates) >= MAX_SOURCE_CANDIDATES:
+            break
+    return candidates
+
+
+def _task_source_identity(
+    source_key: object,
+    source_name: object,
+    source_sensitive: bool,
+) -> str:
+    key = str(source_key or "").strip()
+    name = str(source_name or "").strip().casefold()
+    return f"{name}:{key}" if source_sensitive and name else key
+
+
 def normalize_download_concurrency(
     max_concurrent_tasks: object,
     segment_thread_count: object,
@@ -116,18 +193,13 @@ def normalize_download_concurrency(
     return max_tasks, segment_threads
 
 
-# Minimum gap between two stall-watchdog sweeps, in seconds.  Dispatch can
-# call the watchdog in a tight loop and every sweep re-reads the persisted
-# queue, so the sweep is throttled independently of the stall timeout.
-_STALL_SWEEP_INTERVAL = 30.0
-
-
 class _QueueControl(RuntimeError):
     """Internal signal used to stop the active download process safely."""
 
     def __init__(self, action: str) -> None:
         super().__init__(action)
         self.action = action
+
 
 class _HLSPrepareLimitError(RuntimeError):
     """A global playlist preparation budget was exhausted."""
@@ -138,7 +210,7 @@ def _mpegts_payload_offset(data: bytes) -> int:
 
     if not data.startswith(b"\xff\xd8\xff"):
         return 0
-    limit = max(0, min(len(data) - 376, 4096))
+    limit = max(0, min(len(data) - 377, 4096))
     for offset in range(limit + 1):
         if data[offset] == 0x47 and data[offset + 188] == 0x47 and data[offset + 376] == 0x47:
             return offset
@@ -158,12 +230,13 @@ class _LoopbackHTTPServer(http.server.ThreadingHTTPServer):
 class _SegmentProxy:
     """Loopback-only streaming proxy that removes fake JPEG segment headers."""
 
-    def __init__(self, allowed_private_ranges: Iterable[str] = ()) -> None:
+    def __init__(self, allowed_private_ranges: Iterable[str] = (), proxy_url: object = None) -> None:
         self._urls: Dict[str, str] = {}
         self._reverse: Dict[str, str] = {}
         self._server: Optional[http.server.ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._allowed_private_ranges = tuple(allowed_private_ranges or ())
+        self._proxy_url = proxy_url
 
     def __enter__(self) -> "_SegmentProxy":
         return self
@@ -191,11 +264,14 @@ class _SegmentProxy:
                     range_header = self.headers.get("Range")
                     if range_header:
                         request_headers["Range"] = range_header
+                    request_kwargs: Dict[str, Any] = {"headers": request_headers}
+                    if proxy._proxy_url:
+                        request_kwargs["proxy_url"] = proxy._proxy_url
                     connection, response, _ = _request_public_url(
                         remote_url,
                         30,
                         proxy._allowed_private_ranges,
-                        headers=request_headers,
+                        **request_kwargs,
                     )
                     try:
                         partial = response.status == 206
@@ -302,26 +378,15 @@ class DownloadTask:
     # MoviePilot's native download projection uses a 0..1 value.  Older
     # persisted tasks do not have this field and are restored with 0.0.
     progress: float = 0.0
-    # Wall-clock timestamp of the last observed progress advance.  Drives the
-    # stall watchdog: a running task whose progress stops moving for longer
-    # than the configured timeout is aborted and rotated to the next source.
-    # Restored as 0.0 for tasks persisted before the watchdog existed, which
-    # the watchdog treats as "unknown" and backfills on the first sweep.
-    last_progress_at: float = 0.0
     # Empty keeps persisted tasks created before engine attribution compatible.
     download_engine: str = ""
     # Persist before MoviePilot moves the completed file so season totals stay
     # stable across plugin/container restarts.
     downloaded_bytes: int = 0
-    # Fallback sources for this episode, in the order the subscription results
-    # were ranked.  Only meaningful when the plugin runs with
-    # ``source_strategy="first"``: the top-1 truncation happens on the plugin
-    # side and the surviving alternates are handed over here.  An empty list
-    # (older persisted tasks included) means "no fallback" == legacy behavior.
-    alt_urls: List[str] = field(default_factory=list)
-    # Playback urls already attempted and failed.  Keeps the rotation
-    # idempotent so a task can never hammer the same source twice.
-    failed_urls: List[str] = field(default_factory=list)
+    # Keep the original source identity stable while a failed task rotates
+    # through alternate URLs.
+    source_identity: str = ""
+    source_candidates: List[Dict[str, str]] = field(default_factory=list)
 
     @classmethod
     def from_episode(
@@ -357,25 +422,44 @@ class DownloadTask:
             ffmpeg_path=ffmpeg_path,
         )
 
-    @property
-    def identity_key(self) -> str:
+    def _host_media_identity(self) -> str:
         host_source = str(self.host_media_source or "").strip().casefold()
         host_id = str(self.host_media_id or "").strip()
-        media_identity = (
-            f"{host_source}:{host_id}"
-            if host_source and host_id
-            else str(self.media_id or "").strip()
+        if not host_source or not host_id:
+            return ""
+        return f"{host_source}:{host_id}"
+
+    @property
+    def stable_source_identity(self) -> str:
+        """Keep the original source stable after automatic failover."""
+        return str(self.source_identity or "").strip() or _task_source_identity(
+            self.source_key,
+            self.source_name,
+            self.source_sensitive,
         )
-        source_name = str(self.source_name or "").strip().casefold()
-        source_identity = (
-            f"{source_name}:{self.source_key}"
-            if self.source_sensitive and source_name
-            else str(self.source_key or "").strip()
-        )
+
+    @property
+    def identity_key(self) -> str:
+        media_identity = self._host_media_identity() or str(self.media_id or "").strip()
         return (
-            f"{source_identity}|{media_identity}|"
+            f"{self.stable_source_identity}|{media_identity}|"
             f"{self.season}|{self.episode}|{self.mode}"
         )
+
+    @property
+    def media_episode_key(self) -> str:
+        """Identify one library episode without the source that produced it.
+
+        MoviePilot files, scrapes and tracks subscriptions by the host media
+        identity, so the same episode downloaded from two LunaTV sources is one
+        library entry.  A row without a host identity keeps only its strict
+        :attr:`identity_key` and never cross-matches.
+        """
+
+        host_identity = self._host_media_identity()
+        if not host_identity:
+            return ""
+        return f"{host_identity}|{self.season}|{self.episode}|{self.mode}"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -387,49 +471,6 @@ class DownloadTask:
             "state": self.state,
             "error": _redact_error_urls(self.error),
         }
-
-
-def _normalize_url_list(value: object) -> List[str]:
-    """De-duplicated, order-preserving list of non-empty url strings."""
-    if not isinstance(value, (list, tuple)):
-        return []
-    seen: set[str] = set()
-    result: List[str] = []
-    for item in value:
-        if isinstance(item, dict):
-            # 旧版本曾把结构化候选对象（含 url 键）写进 alt_urls。
-            item = item.get("url")
-        url = str(item or "").strip()
-        if not url or url in seen:
-            continue
-        seen.add(url)
-        result.append(url)
-    return result
-
-
-def _merge_fallback_urls(*groups: object) -> List[str]:
-    """Concatenate several url lists keeping first-seen order."""
-    merged: List[str] = []
-    for group in groups:
-        merged.extend(_normalize_url_list(group))
-    return _normalize_url_list(merged)
-
-
-def _next_fallback_url(alt_urls: object, failed_urls: object) -> str:
-    """First alternate url not attempted yet (empty string when exhausted)."""
-    tried = set(_normalize_url_list(failed_urls))
-    for url in _normalize_url_list(alt_urls):
-        if url not in tried:
-            return url
-    return ""
-
-
-def _url_host(url: str) -> str:
-    """Host part of a url, so notifications never print the full link."""
-    try:
-        return urllib.parse.urlparse(str(url or "")).netloc or "未知源"
-    except Exception:
-        return "未知源"
 
 
 def _download_task_from_payload(value: object) -> DownloadTask:
@@ -457,6 +498,7 @@ def _download_task_from_payload(value: object) -> DownloadTask:
         "control_action",
         "output",
         "download_engine",
+        "source_identity",
     )
     optional_string_fields = (
         "host_media_source",
@@ -478,29 +520,19 @@ def _download_task_from_payload(value: object) -> DownloadTask:
     if any(
         isinstance(getattr(task, name), bool)
         or not isinstance(getattr(task, name), (int, float))
-        for name in ("created_at", "completed_at", "progress", "last_progress_at")
+        for name in ("created_at", "completed_at", "progress")
     ):
         raise ValueError("task record contains an invalid number")
     if type(task.delete_file) is not bool:
         raise ValueError("task record contains an invalid delete flag")
     if type(task.source_sensitive) is not bool:
         raise ValueError("task record contains an invalid source sensitivity flag")
-    for name in ("alt_urls", "failed_urls"):
-        candidate = getattr(task, name)
-        if not isinstance(candidate, (list, tuple)):
-            raise ValueError("task record contains an invalid fallback url list")
-        normalized: List[str] = []
-        for item in candidate:
-            if isinstance(item, dict):
-                # 旧版本把结构化候选对象（含 url 键）写进了 alt_urls；
-                # 读取时归一化为 url 字符串，避免存量数据拒载。
-                item = item.get("url")
-            if not isinstance(item, str):
-                raise ValueError("task record contains an invalid fallback url list")
-            url = item.strip()
-            if url and url not in normalized:
-                normalized.append(url)
-        setattr(task, name, normalized)
+    if not isinstance(task.source_candidates, list):
+        raise ValueError("task record contains an invalid source candidate list")
+    task.source_candidates = normalize_source_candidates(
+        task.source_candidates,
+        current_url=task.url,
+    )
     if task.control_action not in {"", "pause", "remove"}:
         raise ValueError("task record contains an unknown control action")
     return task
@@ -539,6 +571,7 @@ class _SerialDownloadQueue:
         self._idle_event.set()
         self._delete_file_tasks: set[str] = set()
         self._allowed_private_ranges = tuple(allowed_private_ranges or ())
+        self._download_proxy: Optional[ProxySpec] = None
         # Standalone/legacy hosts retain the historical N-only behavior.
         # MoviePilot passes its plugin data directory and enables the managed
         # N_m3u8DL-RE is the sole VOD download engine.
@@ -571,40 +604,6 @@ class _SerialDownloadQueue:
             raise RuntimeError(f"{source_key} 损坏且隔离失败") from exc
         raise ValueError(f"{source_key} 持久化数据损坏：{reason}")
 
-    def _quarantine_and_skip(
-        self,
-        source_key: str,
-        quarantine_key: str,
-        payload: object,
-        reason: str,
-    ) -> None:
-        """Back up corrupt data, notify loudly, and continue with clean state.
-
-        A single bad record must never keep the plugin from loading: the
-        original payload stays quarantined for inspection while the queue
-        starts empty (the next ``_write`` purges the corrupt records).
-        """
-        try:
-            self._save(
-                quarantine_key,
-                {
-                    "schema": self.PERSISTENCE_SCHEMA,
-                    "source_key": source_key,
-                    "reason": reason,
-                    "payload": payload,
-                },
-            )
-        except Exception as exc:
-            raise RuntimeError(f"{source_key} 损坏且隔离失败") from exc
-        try:
-            self._notify(
-                "LunaTV 持久化数据已隔离",
-                f"{source_key} 数据损坏（{reason}），已备份到隔离区并跳过；"
-                "相关任务状态已重置。",
-            )
-        except Exception:
-            pass
-
     def _load_versioned_items(
         self,
         source_key: str,
@@ -617,25 +616,22 @@ class _SerialDownloadQueue:
         if isinstance(raw, list):
             return raw, list(raw)
         if not isinstance(raw, dict):
-            self._quarantine_and_skip(
+            self._quarantine_payload(
                 source_key, quarantine_key, raw, "payload is not a list or envelope"
             )
-            return raw, []
         if set(raw) != {"schema", "items"}:
-            self._quarantine_and_skip(
+            self._quarantine_payload(
                 source_key, quarantine_key, raw, "envelope fields are invalid"
             )
-            return raw, []
         if type(raw.get("schema")) is not int or raw.get("schema") != self.PERSISTENCE_SCHEMA:
             self._quarantine_payload(
                 source_key, quarantine_key, raw, "schema is unknown"
             )
         items = raw.get("items")
         if not isinstance(items, list):
-            self._quarantine_and_skip(
+            self._quarantine_payload(
                 source_key, quarantine_key, raw, "envelope items are not a list"
             )
-            return raw, []
         return raw, list(items)
 
     def _recover_interrupted_tasks(self) -> None:
@@ -784,8 +780,7 @@ class _SerialDownloadQueue:
             try:
                 tasks.append(_download_task_from_payload(item))
             except ValueError as exc:
-                # 备份后跳过坏记录：宁可丢一条任务也不能让插件无法启动。
-                self._quarantine_and_skip(
+                self._quarantine_payload(
                     self.DATA_KEY,
                     self.DATA_QUARANTINE_KEY,
                     raw,
@@ -895,6 +890,11 @@ class _SerialDownloadQueue:
             target.classification_source = getattr(task, "classification_source", None)
             target.source_name = task.source_name
             target.source_sensitive = task.source_sensitive
+            target.source_identity = task.source_identity or target.source_identity
+            target.source_candidates = normalize_source_candidates(
+                task.source_candidates,
+                current_url=task.url,
+            )
             target.mode = task.mode
             target.ffmpeg_path = task.ffmpeg_path
             target.state = "completed"
@@ -990,6 +990,78 @@ class _SerialDownloadQueue:
     def list_tasks(self) -> List[Dict[str, Any]]:
         with self._lock:
             return [task.to_dict() for task in reversed(self._read())]
+
+    def completed_outputs(self) -> Dict[str, str]:
+        """Map episode identity keys to the artifact path of a finished download.
+
+        MoviePilot moves a completed download into the media library, so the
+        artifact disappears while the queue row keeps the only local record of
+        that download.  Callers use these paths to rebuild the host download
+        history without downloading the episode a second time.
+
+        Counter-only rows written without an artifact path are omitted: they
+        exist to keep the episode counters honest, not to prove a download.
+        """
+
+        outputs: Dict[str, str] = {}
+        with self._lock:
+            for item in self._read():
+                if item.state != "completed":
+                    continue
+                output = str(item.output or "").strip()
+                if output:
+                    outputs[item.identity_key] = output
+        return outputs
+
+    def completed_media_outputs(self) -> Dict[str, str]:
+        """Map library episodes to the artifact of a finished download.
+
+        Same contract as :meth:`completed_outputs`, but keyed by
+        :attr:`DownloadTask.media_episode_key`.  A subscription refresh can
+        resolve an episode from a different source than the one that downloaded
+        it, and the host library only knows the media identity, so the strict
+        per-source key alone loses those finished episodes.
+        """
+
+        outputs: Dict[str, str] = {}
+        with self._lock:
+            for item in self._read():
+                if item.state != "completed":
+                    continue
+                output = str(item.output or "").strip()
+                media_key = item.media_episode_key
+                if output and media_key:
+                    outputs[media_key] = output
+        return outputs
+
+    def discard_pending_superseded(self, media_key: str) -> int:
+        """Drop queued re-downloads of a library episode that is already held.
+
+        Called by a subscription refresh that proved the episode finished, so
+        the pending rows it dropped are the ones an older refresh queued while
+        the host download history was still incomplete.  Rows carrying an
+        explicit source (the manual download UI) and running rows stay: the
+        first is the user's own request, the second belongs to the ffmpeg
+        control path.
+        """
+
+        if not media_key:
+            return 0
+        with self._lock:
+            tasks = self._read()
+            kept = [
+                task
+                for task in tasks
+                if not (
+                    task.state in {"pending", "paused"}
+                    and not task.source_sensitive
+                    and task.media_episode_key == media_key
+                )
+            ]
+            removed = len(tasks) - len(kept)
+            if removed:
+                self._write(kept)
+            return removed
 
     def summary(self) -> Dict[str, int]:
         counts: Dict[str, int] = {"pending": 0, "running": 0, "completed": 0, "failed": 0}
@@ -1206,7 +1278,6 @@ class _SerialDownloadQueue:
                 return {"processed": 0}
             task.state = "running"
             task.progress = max(0.0, min(1.0, float(task.progress or 0.0)))
-            task.last_progress_at = time.time()
             task.control_action = ""
             task.delete_file = False
             task.attempts += 1
@@ -1753,15 +1824,19 @@ class _SerialDownloadQueue:
             return False
         try:
             with tempfile.TemporaryDirectory(prefix="lunatv-hls-") as temp_dir, _SegmentProxy(
-                self._allowed_private_ranges
+                self._allowed_private_ranges, self._download_proxy
             ) as proxy:
                 if self._control_event.is_set():
                     raise _QueueControl("controlled")
+                prepare_kwargs: Dict[str, Any] = {}
+                if self._download_proxy:
+                    prepare_kwargs["proxy_url"] = self._download_proxy
                 input_url = self._prepare_hls_input(
                     task.url,
                     Path(temp_dir),
                     proxy.url_for,
                     self._allowed_private_ranges,
+                    **prepare_kwargs,
                 )
                 if self._control_event.is_set():
                     raise _QueueControl("controlled")
@@ -1873,12 +1948,6 @@ class _SerialDownloadQueue:
             task = next((item for item in tasks if item.task_id == task_id), None)
             if task is None or task.state != "running":
                 return
-            # Refresh the stall watchdog clock whenever the engine shows
-            # forward movement.  The engine caps its own projection at 0.99
-            # well before the file is finished, so a saturated value still
-            # counts as alive -- only a silent engine is treated as stalled.
-            if value > task.progress or value >= 0.99:
-                task.last_progress_at = time.time()
             task.progress = value
             self._write(tasks)
 
@@ -2274,6 +2343,7 @@ class _SerialDownloadQueue:
         ad_url_matcher: Optional[Callable[[str], bool]] = None,
         ad_scan_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
         segment_height_probe: Optional[Callable[[str], int]] = None,
+        proxy_url: object = None,
     ) -> str:
         """Materialize playlists locally so ffmpeg can read zstd HTTP responses.
 
@@ -2317,12 +2387,15 @@ class _SerialDownloadQueue:
             final_url = requested_url
             for attempt in range(2):
                 try:
+                    fetch_kwargs: Dict[str, Any] = {"deadline": deadline}
+                    if proxy_url:
+                        fetch_kwargs["proxy_url"] = proxy_url
                     payload, final_url = _fetch_public_url(
                         requested_url,
                         30,
                         _HLS_PLAYLIST_MAX_BYTES + 1,
                         allowed_private_ranges,
-                        deadline=deadline,
+                        **fetch_kwargs,
                     )
                     break
                 except OSError as exc:
@@ -2331,22 +2404,25 @@ class _SerialDownloadQueue:
                         r"probe(?: request returned)? HTTP (\d{3})",
                         message,
                     )
-                    retryable = (
-                        isinstance(exc, (TimeoutError, ConnectionError))
-                        or (
-                            http_status is not None
-                            and (
-                                int(http_status.group(1)) in {408, 425, 429}
-                                or int(http_status.group(1)) >= 500
+                    if isinstance(exc, ProxyResponseError):
+                        retryable = exc.status_code in {408, 425, 429} or exc.status_code >= 500
+                    else:
+                        retryable = (
+                            isinstance(exc, (TimeoutError, ConnectionError))
+                            or (
+                                http_status is not None
+                                and (
+                                    int(http_status.group(1)) in {408, 425, 429}
+                                    or int(http_status.group(1)) >= 500
+                                )
+                            )
+                            or (
+                                http_status is None
+                                and not message.startswith(
+                                    ("probe redirect", "too many probe redirects")
+                                )
                             )
                         )
-                        or (
-                            http_status is None
-                            and not message.startswith(
-                                ("probe redirect", "too many probe redirects")
-                            )
-                        )
-                    )
                     if time.monotonic() >= deadline:
                         raise _HLSPrepareLimitError(
                             "m3u8 播放列表准备超时"
@@ -2782,22 +2858,16 @@ class DownloadQueue(_SerialDownloadQueue):
         segment_thread_count: int = DEFAULT_SEGMENT_THREAD_COUNT,
         allowed_private_ranges: Iterable[str] = (),
         ad_filter_regex: str = "",
-        fallback_resolver: Optional[Callable[[DownloadTask], List[str]]] = None,
-        stall_timeout_minutes: float = 15.0,
+        download_proxy: object = None,
+        on_ad_scan: Optional[Callable[[DownloadTask, Dict[str, Any]], None]] = None,
+        auto_source_failover: bool = True,
     ) -> None:
         self._load = load
         self._save = save
         self._notify = notify
         self._on_complete = on_complete
-        # 失败时跨源重新搜索 + 健康探针的解析器（由插件侧注入）。
-        # 不在此处调用，避免下载器反向依赖插件搜索子系统。
-        self._fallback_resolver: Optional[Callable[[DownloadTask], List[str]]] = (
-            fallback_resolver
-        )
-        # 无进展看门狗：running 任务进度静止超过该分钟数即中止并换源。
-        # 0/负数表示关闭（退回旧行为：只有真正失败才换源）。
-        self._stall_timeout_minutes = stall_timeout_minutes
-        self._last_stall_sweep = 0.0
+        self._on_ad_scan = on_ad_scan
+        self._auto_source_failover = bool(auto_source_failover)
         self._lock = threading.RLock()
         self._stop = False
         (
@@ -2826,6 +2896,7 @@ class DownloadQueue(_SerialDownloadQueue):
         self._idle_event.set()
         self._delete_file_tasks: set[str] = set()
         self._allowed_private_ranges = tuple(allowed_private_ranges or ())
+        self._download_proxy = parse_proxy_url(download_proxy)
         self._ad_filter_regex = str(ad_filter_regex or "").strip()
         self._ad_filter_pattern: Optional[re.Pattern[str]] = None
         if self._ad_filter_regex:
@@ -2846,17 +2917,23 @@ class DownloadQueue(_SerialDownloadQueue):
             ]
         )
 
-    def set_fallback_resolver(
-        self, resolver: Optional[Callable[[DownloadTask], List[str]]]
-    ) -> None:
-        """绑定「失败后跨源重新搜索活链」的解析器（由插件侧实现并注入）。"""
-        self._fallback_resolver = resolver
-
     def _new_n_engine(self, data_path: Path) -> N_m3u8DLEngine:
+        kwargs: Dict[str, Any] = {"thread_count": self.segment_thread_count}
+        if self._download_proxy is not None:
+            kwargs["proxy_url"] = self._download_proxy
         try:
-            return N_m3u8DLEngine(data_path, thread_count=self.segment_thread_count)
+            return N_m3u8DLEngine(data_path, **kwargs)
         except TypeError as exc:
-            if "thread_count" not in str(exc):
+            message = str(exc)
+            if "proxy_url" in message:
+                kwargs.pop("proxy_url", None)
+                try:
+                    return N_m3u8DLEngine(data_path, **kwargs)
+                except TypeError as fallback_exc:
+                    if "thread_count" not in str(fallback_exc):
+                        raise
+                    return N_m3u8DLEngine(data_path)
+            if "thread_count" not in message:
                 raise
             return N_m3u8DLEngine(data_path)
 
@@ -3003,20 +3080,97 @@ class DownloadQueue(_SerialDownloadQueue):
             return f"invalid:{task.task_id}"
         return os.path.normcase(str(destination))
 
+    @staticmethod
+    def _concurrency_group_key(task: DownloadTask) -> tuple[str, ...]:
+        """Group TV episodes so parallel slots prefer different seasons."""
+        if str(task.media_type or "").strip().casefold() != "tv":
+            return ("task", str(task.task_id or ""))
+        media_identity = task._host_media_identity() or str(task.media_id or "").strip()
+        if not media_identity:
+            media_identity = "|".join(
+                (
+                    str(task.title or "").strip(),
+                    str(task.year or "").strip(),
+                )
+            )
+        try:
+            season = str(int(task.season))
+        except (TypeError, ValueError):
+            season = str(task.season or "")
+        return (
+            "tv",
+            task.stable_source_identity,
+            media_identity,
+            season,
+            str(task.mode or "").strip(),
+            str(task.root or "").strip(),
+        )
+
+    @staticmethod
+    def _task_claim_count(task: DownloadTask) -> int:
+        try:
+            attempts = max(0, int(task.attempts or 0))
+        except (TypeError, ValueError):
+            attempts = 0
+        if attempts:
+            return attempts
+        return 0 if str(task.state or "").lower() in {"pending", "paused"} else 1
+
     def _next_claimable_task(
         self,
         tasks: List[DownloadTask],
     ) -> Optional[DownloadTask]:
         active_destinations = set(self._active_destinations.values())
-        return next(
+        claimable = [
+            item
+            for item in tasks
+            if item.state == "pending"
+            and self._destination_key(item) not in active_destinations
+        ]
+        if not claimable:
+            return None
+        active_ids = set(self._active)
+        active_groups = {
+            self._concurrency_group_key(item)
+            for item in tasks
+            if item.task_id in active_ids
+        }
+        preferred = [
+            item
+            for item in claimable
+            if self._concurrency_group_key(item) not in active_groups
+        ]
+        if not preferred:
+            return claimable[0]
+        first_non_tv = next(
             (
-                item
-                for item in tasks
-                if item.state == "pending"
-                and self._destination_key(item) not in active_destinations
+                index
+                for index, item in enumerate(preferred)
+                if str(item.media_type or "").strip().casefold() != "tv"
             ),
-            None,
+            len(preferred),
         )
+        tv_candidates = preferred[:first_non_tv]
+        if not tv_candidates:
+            return preferred[0]
+        group_claim_counts: Dict[tuple[str, ...], int] = {}
+        for item in tasks:
+            if str(item.media_type or "").strip().casefold() != "tv":
+                continue
+            group_key = self._concurrency_group_key(item)
+            group_claim_counts[group_key] = (
+                group_claim_counts.get(group_key, 0) + self._task_claim_count(item)
+            )
+        return min(
+            enumerate(tv_candidates),
+            key=lambda indexed: (
+                group_claim_counts.get(
+                    self._concurrency_group_key(indexed[1]),
+                    0,
+                ),
+                indexed[0],
+            ),
+        )[1]
 
     @property
     def _control_event(self) -> threading.Event:
@@ -3033,7 +3187,6 @@ class DownloadQueue(_SerialDownloadQueue):
                 return None
             task.state = "running"
             task.progress = max(0.0, min(1.0, float(task.progress or 0.0)))
-            task.last_progress_at = time.time()
             task.attempts += 1
             task.download_engine = "N_m3u8DL-RE"
             control = _TaskControl()
@@ -3086,6 +3239,24 @@ class DownloadQueue(_SerialDownloadQueue):
             return {"processed": 0, "stopped": True} if self._stop else {"processed": 0}
         return self._run_claimed(*claimed)
 
+    @staticmethod
+    def _is_artifactless_completion(task: DownloadTask) -> bool:
+        """Recognize completion rows that only mirror MoviePilot's download history.
+
+        Subscription refreshes persist such a row when the host already claims
+        the episode for the same identity (``attempts == 0``, empty ``output``
+        and no bytes).  The claim is durable bookkeeping, but it carries no
+        artifact: once the library files are gone the row must not silently
+        block a real re-download of the same episode.
+        """
+
+        return (
+            task.state == "completed"
+            and not str(task.output or "").strip()
+            and int(getattr(task, "downloaded_bytes", 0) or 0) <= 0
+            and int(getattr(task, "attempts", 0) or 0) <= 0
+        )
+
     def enqueue(self, task: DownloadTask) -> bool:
         """Persist a new task while preserving the legacy boolean contract."""
         if not task.url or not task.root:
@@ -3101,20 +3272,20 @@ class DownloadQueue(_SerialDownloadQueue):
             for existing in tasks:
                 if existing.identity_key != task.identity_key:
                     continue
-                if existing.state in {"pending", "running", "paused", "completed"}:
+                if existing.state in {"pending", "running", "paused"}:
                     return False
-                if existing.state != "failed":
+                if existing.state == "completed" and not self._is_artifactless_completion(
+                    existing
+                ):
                     return False
+                if existing.state not in {"completed", "failed"}:
+                    return False
+                if existing.state == "completed":
+                    LOGGER.info(
+                        "LunaTV 历史占位任务无实际产物，重新排队：identity=%s",
+                        existing.identity_key,
+                    )
                 task.task_id = existing.task_id
-                # Merge alternates discovered by this scan, then prefer the
-                # next unattempted one over re-queuing the exact same url.
-                # ``existing.url`` counts as attempted because the task is
-                # already in the failed state.
-                existing.alt_urls = _merge_fallback_urls(existing.alt_urls, task.alt_urls)
-                fallback_url = _next_fallback_url(
-                    existing.alt_urls,
-                    _merge_fallback_urls(existing.failed_urls, [existing.url]),
-                )
                 existing.state = "pending"
                 existing.progress = 0.0
                 existing.error = ""
@@ -3130,7 +3301,7 @@ class DownloadQueue(_SerialDownloadQueue):
                 existing.media_type = task.media_type
                 existing.season = task.season
                 existing.episode = task.episode
-                existing.url = fallback_url or task.url
+                existing.url = task.url
                 existing.root = task.root
                 existing.host_media_source = task.host_media_source
                 existing.host_media_id = task.host_media_id
@@ -3140,6 +3311,12 @@ class DownloadQueue(_SerialDownloadQueue):
                 existing.classification_policy_revision = getattr(task, "classification_policy_revision", None)
                 existing.classification_source = getattr(task, "classification_source", None)
                 existing.source_name = task.source_name
+                existing.source_sensitive = task.source_sensitive
+                existing.source_identity = task.source_identity or existing.source_identity
+                existing.source_candidates = normalize_source_candidates(
+                    task.source_candidates,
+                    current_url=task.url,
+                )
                 existing.mode = task.mode
                 existing.ffmpeg_path = task.ffmpeg_path
                 existing.download_engine = ""
@@ -3174,8 +3351,6 @@ class DownloadQueue(_SerialDownloadQueue):
             output = self._execute(task)
         except _QueueControl as exc:
             action = control.action or exc.action
-            if action == "stall":
-                return self._finish_stalled(task, control)
             if action not in {"pause", "remove"}:
                 action = "pause"
             return self._finish_controlled(task, control, action)
@@ -3271,6 +3446,85 @@ class DownloadQueue(_SerialDownloadQueue):
                 last_error = exc
         assert last_error is not None
         raise last_error
+
+    def _persist_source_failover(
+        self,
+        task: DownloadTask,
+    ) -> Optional[tuple[str, str]]:
+        """Move one failed task to its next persisted source candidate."""
+        tasks = self._read()
+        current = next((item for item in tasks if item.task_id == task.task_id), None)
+        if current is None:
+            return None
+        candidates = normalize_source_candidates(
+            current.source_candidates,
+            current_url=current.url,
+        )
+        if not candidates:
+            return None
+
+        candidate = candidates[0]
+        old_label = str(current.source_name or current.source_key or "当前来源")
+        new_label = str(
+            candidate.get("source_name")
+            or candidate.get("source_key")
+            or "备用来源"
+        )
+        if not current.source_identity:
+            current.source_identity = _task_source_identity(
+                current.source_key,
+                current.source_name,
+                current.source_sensitive,
+            )
+        current.source_candidates = candidates[1:]
+        current.source_key = candidate.get("source_key") or current.source_key
+        current.source_name = candidate.get("source_name") or None
+        current.url = candidate["url"]
+        current.state = "pending"
+        current.progress = 0.0
+        current.error = ""
+        current.control_action = ""
+        current.delete_file = False
+        current.output = ""
+        current.completed_at = 0.0
+        current.downloaded_bytes = 0
+        current.download_engine = ""
+        try:
+            self._write(tasks)
+        except Exception:
+            # A host data store may report an error after applying the write.
+            # Re-read before falling back to a terminal failure so a successful
+            # source switch is never performed twice.
+            persisted = self._read()
+            durable = next(
+                (item for item in persisted if item.task_id == task.task_id),
+                None,
+            )
+            if (
+                durable is None
+                or durable.state != "pending"
+                or durable.url != current.url
+            ):
+                raise
+            current = durable
+
+        # The claimed object is only an in-memory projection; keep it aligned
+        # for notifications and completion callbacks after the next attempt.
+        task.source_key = current.source_key
+        task.source_name = current.source_name
+        task.source_identity = current.source_identity
+        task.source_candidates = list(current.source_candidates)
+        task.url = current.url
+        task.state = current.state
+        task.progress = current.progress
+        task.error = current.error
+        task.control_action = current.control_action
+        task.delete_file = current.delete_file
+        task.output = current.output
+        task.completed_at = current.completed_at
+        task.downloaded_bytes = current.downloaded_bytes
+        task.download_engine = current.download_engine
+        return old_label, new_label
 
     def _persist_terminal_intent(self, intent: _TerminalIntent) -> None:
         if intent.state in {"pause", "remove"}:
@@ -3370,232 +3624,11 @@ class DownloadQueue(_SerialDownloadQueue):
                 self._release(task_id)
         return True
 
-    def _requeue_with_fallback(self, task: DownloadTask, error: str) -> bool:
-        """Rotate to the next untried alternate source, if any.
-
-        Returns True when the task was pushed back to ``pending`` with a new
-        url -- the caller must then NOT write a terminal state.  The rotation
-        is bounded by ``alt_urls`` and each url is attempted at most once
-        (``failed_urls``), so it always terminates in a real terminal state.
-
-        When the in-task ``alt_urls`` are exhausted, a configured
-        ``fallback_resolver`` (cross-source re-search + health probe) is
-        consulted for fresh live candidates.  The network call runs WITHOUT
-        the queue lock held so a slow source search never stalls dispatch.
-        """
-        resolver = getattr(self, "_fallback_resolver", None)
-        with self._lock:
-            tasks = self._read()
-            current = next(
-                (item for item in tasks if item.task_id == task.task_id), None
-            )
-            if current is None:
-                return False
-            failed = _merge_fallback_urls(current.failed_urls, [current.url])
-            candidate = _next_fallback_url(current.alt_urls, failed)
-        # 锁外：跨源重新搜索 + 健康探针（网络 I/O，不得持锁）
-        if not candidate and resolver is not None:
-            try:
-                fresh = list(resolver(task))
-            except Exception:
-                LOGGER.exception("LunaTV fallback resolver raised")
-                fresh = []
-            tried = set(_normalize_url_list(failed))
-            norm_current = _normalize_url_list([current.url or ""])
-            if norm_current:
-                tried.add(norm_current[0])
-            fresh = [u for u in _normalize_url_list(fresh) if u and u not in tried]
-            if fresh:
-                with self._lock:
-                    tasks = self._read()
-                    current = next(
-                        (item for item in tasks if item.task_id == task.task_id), None
-                    )
-                    if current is None:
-                        return False
-                    current.alt_urls = _merge_fallback_urls(current.alt_urls, fresh)
-                    failed = _merge_fallback_urls(current.failed_urls, [current.url])
-                    candidate = _next_fallback_url(current.alt_urls, failed)
-                    try:
-                        self._write(tasks)
-                    except Exception:
-                        LOGGER.exception("LunaTV fallback resolver write failed")
-                        return False
-        if not candidate:
-            return False
-        with self._lock:
-            tasks = self._read()
-            current = next(
-                (item for item in tasks if item.task_id == task.task_id), None
-            )
-            if current is None:
-                return False
-            task.alt_urls = list(current.alt_urls)
-            current.failed_urls = failed
-            current.url = candidate
-            current.state = "pending"
-            current.progress = 0.0
-            current.error = error
-            current.control_action = ""
-            current.delete_file = False
-            current.output = ""
-            current.completed_at = 0.0
-            current.downloaded_bytes = 0
-            current.attempts = 0
-            current.download_engine = ""
-            try:
-                self._write(tasks)
-            except Exception:
-                LOGGER.exception("LunaTV fallback requeue write failed")
-                return False
-            task.failed_urls = list(failed)
-            task.url = candidate
-            task.state = "pending"
-            task.progress = 0.0
-            task.error = error
-            task.attempts = 0
-            self._release(task.task_id)
-        remaining = len(_normalize_url_list(task.alt_urls)) - len(task.failed_urls)
-        suffix = (
-            f"（剩余 {remaining} 个候选）" if remaining > 0 else "（已是最后一个候选）"
-        )
-        self._notify(
-            "LunaTV 自动换源",
-            f"{self._notification_text(task)}：源 {_url_host(failed[-1])} 失败，"
-            f"已跨源搜索并切换到备选源 {_url_host(candidate)}{suffix}",
-        )
-        return True
-
-    def _stall_timeout_seconds(self) -> float:
-        """Configured no-progress window before a running task is rotated."""
-
-        raw = getattr(self, "_stall_timeout_minutes", 0)
-        try:
-            minutes = float(raw or 0)
-        except (TypeError, ValueError):
-            return 0.0
-        return minutes * 60.0 if minutes > 0 else 0.0
-
-    def _reap_stalled_tasks(self) -> int:
-        """Abort running tasks whose progress stopped moving.
-
-        A hung download never fails on its own: the engine holds the task in
-        ``running`` forever, so the failure-driven fallback rotation never
-        fires.  That is exactly the "下载中一直不动" case -- the task is
-        neither completed nor failed and therefore invisible to the rotation.
-        This watchdog turns silence into the same rotation path a real failure
-        takes, so a mid-download hang (sitting at e.g. 40% with no throughput)
-        becomes recoverable instead of blocking the queue slot forever.
-
-        Only the cancellation signal is raised here.  The owning worker owns
-        the state transition, so the persisted record and the in-memory claim
-        can never diverge.
-        """
-
-        timeout = self._stall_timeout_seconds()
-        if timeout <= 0:
-            return 0
-        now = time.time()
-        # Dispatch can call this in a tight loop and every sweep re-reads the
-        # persisted queue, so throttle the sweep itself.
-        if now - getattr(self, "_last_stall_sweep", 0.0) < _STALL_SWEEP_INTERVAL:
-            return 0
-        self._last_stall_sweep = now
-        with self._lock:
-            controls = list(self._active.items())
-            tasks = self._read()
-        by_id = {item.task_id: item for item in tasks}
-        reaped = 0
-        for task_id, control in controls:
-            if control.action:
-                continue
-            task = by_id.get(task_id)
-            if task is None or task.state != "running":
-                continue
-            # Tasks persisted before the watchdog existed carry no clock.
-            # Backfill once instead of reaping them on the very first sweep.
-            if not task.last_progress_at:
-                with self._lock:
-                    fresh = self._read()
-                    current = next(
-                        (item for item in fresh if item.task_id == task_id), None
-                    )
-                    if current is not None and not current.last_progress_at:
-                        current.last_progress_at = now
-                        try:
-                            self._write(fresh)
-                        except Exception:
-                            LOGGER.exception("LunaTV stall backfill write failed")
-                continue
-            if now - task.last_progress_at < timeout:
-                continue
-            LOGGER.warning(
-                "LunaTV 下载无进展 %.1f 分钟，判定卡住并换源: task_id=%s title=%s S%sE%s",
-                (now - task.last_progress_at) / 60.0,
-                task_id,
-                task.title,
-                task.season,
-                task.episode,
-            )
-            control.action = "stall"
-            control.event.set()
-            reaped += 1
-        return reaped
-
-    def reap_stalled_tasks(self) -> int:
-        """Public sweep entry used by the plugin's periodic scheduler.
-
-        The dispatch loop only runs while there is pending work, so a queue
-        whose single task is hanging would never self-check.  The scheduler
-        drives the watchdog instead, which keeps the sweep alive while any
-        task is still running.
-        """
-
-        return self._reap_stalled_tasks()
-
-    def _finish_stalled(
-        self, task: DownloadTask, control: _TaskControl
-    ) -> Dict[str, Any]:
-        """Rotate a task whose download stopped making progress.
-
-        Retrying the same stalled url is pointless, so this goes straight to
-        the bounded fallback rotation: next untried alternate, then the
-        cross-source resolver, then a real terminal ``failed`` state.
-        """
-
-        error = f"下载无进展超过 {int(self._stall_timeout_seconds() // 60)} 分钟"
-        if self._requeue_with_fallback(task, error):
-            return {
-                "processed": 1,
-                "task_id": task.task_id,
-                "state": "pending",
-                "fallback": True,
-                "stalled": True,
-            }
-        with self._lock:
-            try:
-                self._persist_terminal_intent(
-                    _TerminalIntent(
-                        task=task, control=control, state="failed", error=error
-                    )
-                )
-            except Exception:
-                self._defer_terminal(task, control, "failed", error=error)
-            else:
-                self._release(task.task_id)
-        return {"processed": 1, "task_id": task.task_id, "state": "failed"}
-
     def _finish_failed(
         self, task: DownloadTask, control: _TaskControl, exc: Exception
     ) -> Dict[str, Any]:
         safe_error = _redact_error_urls(exc)
-        if control.action == "" and self._requeue_with_fallback(task, safe_error):
-            return {
-                "processed": 1,
-                "task_id": task.task_id,
-                "state": "pending",
-                "fallback": True,
-            }
+        switched: Optional[tuple[str, str]] = None
         with self._lock:
             if control.action == "remove":
                 state = "remove"
@@ -3603,27 +3636,46 @@ class DownloadQueue(_SerialDownloadQueue):
                 state = "pause"
             else:
                 state = "failed"
-            try:
-                self._persist_terminal_intent(
-                    _TerminalIntent(
-                        task=task,
-                        control=control,
-                        state=state,
-                        error=safe_error,
-                    )
-                )
-            except Exception:
-                self._defer_terminal(task, control, state, error=safe_error)
-                persisted = False
-            else:
+            if state == "failed" and self._auto_source_failover:
+                try:
+                    switched = self._persist_source_failover(task)
+                except Exception:
+                    LOGGER.exception("LunaTV 自动换源持久化失败")
+            if switched is not None:
                 self._release(task.task_id)
                 persisted = True
+            else:
+                try:
+                    self._persist_terminal_intent(
+                        _TerminalIntent(
+                            task=task,
+                            control=control,
+                            state=state,
+                            error=safe_error,
+                        )
+                    )
+                except Exception:
+                    self._defer_terminal(task, control, state, error=safe_error)
+                    persisted = False
+                else:
+                    self._release(task.task_id)
+                    persisted = True
+        if switched is not None and persisted:
+            old_label, new_label = switched
+            self._notify(
+                "LunaTV 自动换源",
+                f"{self._notification_text(task)}：{old_label}下载失败，已切换到{new_label}",
+            )
+            return {
+                "processed": 1,
+                "task_id": task.task_id,
+                "state": "pending",
+                "source": new_label,
+            }
         if state == "failed" and persisted:
-            tried = len(_normalize_url_list(task.failed_urls))
-            suffix = f"（已尝试 {tried} 个源均失败）" if tried else ""
             self._notify(
                 "LunaTV 下载失败",
-                f"{self._notification_text(task)}：{safe_error}{suffix}",
+                f"{self._notification_text(task)}：{safe_error}",
             )
             return {
                 "processed": 1,
@@ -4057,8 +4109,9 @@ class DownloadQueue(_SerialDownloadQueue):
         if not self._m3u8_engines:
             return False
         with tempfile.TemporaryDirectory(prefix="lunatv-hls-") as temp_dir, _SegmentProxy(
-            self._allowed_private_ranges
+            self._allowed_private_ranges, self._download_proxy
         ) as proxy:
+            prepare_kwargs = {"proxy_url": self._download_proxy} if self._download_proxy else {}
             input_url = self._prepare_hls_input(
                 task.url,
                 Path(temp_dir),
@@ -4068,13 +4121,14 @@ class DownloadQueue(_SerialDownloadQueue):
                 (
                     self._is_ad_segment_url
                 ),
-                lambda summary: self._log_ad_scan(task, summary),
+                lambda summary: self._handle_ad_scan(task, summary),
                 lambda segment_url: probe_stream_height(
                     segment_url,
                     ffmpeg_path=task.ffmpeg_path,
                     timeout=3.0,
                     allowed_private_ranges=self._allowed_private_ranges,
                 ),
+                **prepare_kwargs,
             )
             segments = self._playlist_segment_count(Path(input_url))
             engine = self._m3u8_engines[0]
@@ -4114,6 +4168,18 @@ class DownloadQueue(_SerialDownloadQueue):
                 LOGGER.warning("LunaTV N_m3u8DL-RE failed for %s: %s", task.task_id, exc)
                 return False
             return result if engine_output is None else True
+
+    def _handle_ad_scan(self, task: DownloadTask, summary: Dict[str, Any]) -> None:
+        """Log and publish one completed HLS scan without exposing source URLs."""
+        self._log_ad_scan(task, summary)
+        if self._on_ad_scan is None:
+            return
+        try:
+            self._on_ad_scan(task, dict(summary))
+        except Exception as exc:
+            # Statistics must never turn a successful media download into a
+            # failed task. The owner can persist or display the event.
+            LOGGER.warning("LunaTV HLS 扫描统计回调失败：%s", exc)
 
     def task_cache_size(self, task_id: str) -> int:
         """Return bytes in the controlled cache/stage tree for one task only."""

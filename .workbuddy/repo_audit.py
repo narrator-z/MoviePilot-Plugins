@@ -129,28 +129,34 @@ def main():
 
         code = parse_code(pyfile)
 
-        # 索引版本（三份都要能对上代码）
+        # 索引版本：每份索引只对上自己代际的代码（不可拿 v3 代码校验 v2 索引）
         for idx_name, idx in (("package.json", idx_all), ("package.v3.json", idx_v3), ("package.v2.json", idx_v2)):
             if pid not in idx:
                 continue
             meta = idx[pid]
+            if idx_name == "package.json" and meta.get("v3") is not True and meta.get("v2") is not True and meta.get("release") is not True:
+                continue  # 基础索引中不可安装（v3:false 且无 v2:true / release）的旧条目不参与安装
+            gen = "v3" if idx_name == "package.v3.json" or (idx_name == "package.json" and meta.get("v3") is True) else "v2"
+            gen_dir = DIR_V3 if gen == "v3" else DIR_V2
+            gen_code = parse_code(gen_dir / low_v3.get(pid.lower(), pid) / "__init__.py") if gen_dir == DIR_V3 else parse_code(gen_dir / low_v2.get(pid.lower(), pid) / "__init__.py")
+            gv = gen_code["version"] or code["version"]
             iv = meta.get("version")
-            if code["version"] and iv != code["version"]:
+            if gv and iv != gv:
                 lv = "P0" if idx_name != "package.v2.json" else "P1"
-                add(lv, "B", pid, f"{idx_name} version={iv} != 代码 plugin_version={code['version']}")
+                add(lv, "B", pid, f"{idx_name} version={iv} != {gen} 代码 plugin_version={gv}")
             ia = meta.get("author")
-            if code["author"] and ia is not None and ia != code["author"]:
-                add("P0", "C", pid, f"{idx_name} author={ia} != 代码 plugin_author={code['author']}")
+            if gen_code["author"] and ia is not None and ia != gen_code["author"]:
+                add("P0", "C", pid, f"{idx_name} author={ia} != 代码 plugin_author={gen_code['author']}")
             # 必填字段
             for f in ("name", "description", "version", "author", "level", "history"):
                 if f not in meta or meta.get(f) in (None, ""):
                     add("P1", "I", pid, f"{idx_name} 缺字段/为空: {f}")
             # history 最新版本
             h = meta.get("history")
-            if isinstance(h, dict) and h and code["version"]:
+            if isinstance(h, dict) and h and gv:
                 keys = [k.lstrip("v") for k in h]
-                if code["version"] not in keys:
-                    add("P1", "B", pid, f"{idx_name} history 无 {code['version']} 条目（现有最新 {sorted(keys)[-3:]}）")
+                if gv not in keys:
+                    add("P1", "B", pid, f"{idx_name} history 无 {gv} 条目（现有最新 {sorted(keys)[-3:]}）")
             # v3-only 不应出现在 v2 清单
             if pid in v3_only and idx_name == "package.v2.json":
                 add("P0", "D", pid, "v3-only 插件出现在 package.v2.json")
@@ -215,9 +221,12 @@ def main():
                 continue  # 只看插件根级 package.json
             pid = sub.parts[0]
             try:
-                pv = json.loads(pk.read_text(encoding="utf-8")).get("version")
+                pdata = json.loads(pk.read_text(encoding="utf-8"))
             except Exception:
                 continue
+            if "scripts" in pdata or "devDependencies" in pdata:
+                continue  # 前端 Vue 联邦构建工程的 package.json，不是插件版本元数据
+            pv = pdata.get("version")
             real = low_all.get(pid.lower())
             idx_v = (idx_all.get(real) or {}).get("version")
             if pv and idx_v and pv != idx_v:
@@ -304,12 +313,20 @@ def main():
         if t2 == t3:
             print(f"  \u2713 {low_v3[name]}: 完全一致")
             continue
+        # V3 已按官方规范迁移至 app.sdk / app.db.oper.*，导入差异与版本号差异属预期
         diff = [
             ln for ln in difflib.unified_diff(
                 t2.splitlines(), t3.splitlines(), "v2", "v3", lineterm="", n=0
             )
-            if ln[:1] in "+-" and not ln.startswith(("+++", "---"))
+            if ln[:1] in "+-"
+            and not ln.startswith(("+++", "---"))
+            and not re.match(r"^[+-]\s*(from|import)\s+app\.", ln)
+            and not re.match(r"^[+-]\s*plugin_version\s*=", ln)
+            and not re.match(r"^[+-]\s*(#.*)?$", ln)
         ]
+        if not diff:
+            print(f"  \u2713 {low_v3[name]}: 仅 SDK 导入与版本号差异（预期）")
+            continue
         first = diff[0][:110] if diff else "?"
         add("P0", "L", low_v3[name],
             f"v2/v3 __init__.py 不一致（{len(diff)} 行差异）—— 同名插件的共享修复必须两侧同改；首个差异: {first}")

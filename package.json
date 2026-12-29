@@ -4,7 +4,7 @@
     "name": "LunaTV 资源订阅",
     "description": "接入 LunaTV/MoonTV 苹果 CMS 资源，复用 MoviePilot 原生搜索、订阅、目录、整理与媒体库链路。",
     "labels": "订阅,苹果CMS,m3u8,下载,媒体库",
-    "version": "0.4.92",
+    "version": "0.4.113",
     "icon": "lunatvsource.png",
     "author": "narrator-z",
     "project_url": "https://github.com/OneBigMoon/moviepilot-v3-lunatv-source",
@@ -12,6 +12,7 @@
     "release": true,
     "system_version": ">=3.0.0",
     "history": {
+      "0.4.113": "基于上游 OneBigMoon/moviepilot-v3-lunatv-source 0.4.112 重建并同步全部上游修复（0.4.93–0.4.112：跨源重复下载回填、V3 原生表单与 API 统一响应、全局搜索阻塞与序列化、多季调度、同集自动换源、多画质来源聚合、绿联媒体库适配等）；保留本分支定制「CMS 片名【...】/[…] 改写为 (...)，避免被 is_anime() 误判为动漫」；版本跃迁至 0.4.113 以在跨仓库同名去重中胜出。",
       "0.4.92": "修复全局搜索/媒体识别链 to_dict 崩溃：search_medias 与 recognize_media 此前返回 pydantic schema 版 MediaInfo，宿主对模块产物统一调用 to_dict() 序列化，触发 'MediaInfo' object has no attribute 'to_dict' 未捕获异常，导致 /api/v1/media/search 整体 500（含关键词媒体搜索）。现宿主链路改返回 domain 版 MediaInfo（app.sdk.media 稳定出口），并以子类保留 CMS 详情链接；插件自有探索 API（schema response_model）不受影响",
       "0.4.91": "修复 0.4.90 引入的整季订阅回归：候选去重时 CmsEpisode 对象混入共享 url 候选表，订阅刷新报 'str' object has no attribute 'url'——现整季分支改用局部表持有候选对象，共享表仅存 url 字符串",
       "0.4.90": "LunaTV 持久化队列修复 0.4.90：整季订阅的备选源候选表误把 CmsEpisode 对象写入 alt_urls（落盘为字典），重启后严格校验拒载、插件无法启动——现整季分支统一转回 url 字符串；加载器兼容旧字典形态（读取时归一化）；单条坏记录改为「备份隔离后跳过」并通知，不再阻断插件启动",
@@ -114,7 +115,7 @@
     }
   },
   "JackettExtend": {
-    "v3": true,
+    "v3": false,
     "name": "JackettExtend",
     "description": "扩展检索以支持Jackett站点资源",
     "labels": "索引器,Jackett",
@@ -123,7 +124,6 @@
     "author": "narrator-z",
     "level": 1,
     "release": false,
-    "system_version": ">=3.0.0",
     "history": {
       "6.0.4": "V3 规范对齐：宿主能力导入迁移至 app.sdk 稳定出口（config/events/media/network/utilities），SystemConfigOper 改用 app.db.oper；补 pyproject.toml 依赖声明",
       "6.0.3": "修复 v3 侧 __parse_torznab_xml 丢弃 cookies/headers 参数：Jackett 开启 Admin password 后 torznab 接口要求会话 cookie，v3 调用点已传参、函数体却仍用旧的 RequestUtils(timeout=60) 构造请求，导致 search_torrents 恒为空（v2 侧此前已修，v3 漏改）。v2/v3 版本对齐。",
@@ -131,7 +131,7 @@
     }
   },
   "StuckDownloadGuard": {
-    "v3": true,
+    "v3": false,
     "name": "下载守卫",
     "description": "监控下载任务，长时间无速度则降级排至队尾重试，重试无效则切换下载源/清理",
     "labels": "下载管理,监控,队列",
@@ -140,7 +140,6 @@
     "author": "narrator-z",
     "level": 1,
     "release": false,
-    "system_version": ">=3.0.0",
     "history": {
       "1.1.4": "V3 规范对齐：Oper 改用 app.db.oper.*，settings 改经 app.sdk.config；ThreadHelper 保留已登记兼容路径（宿主暂无 SDK 出口）",
       "1.1.3": "异常态立即清理：error / missingFiles / unknown 僵尸种子不再走重试观察窗口，一经发现立即停止并清理（订阅源顺带重搜）；活跃卡顿按有无做种人分流——无做种人直接换源/清理（跳过 30min×重试的空等），有做种人仍先降级排尾重试、达上限再换源；v2/v3 逐行对齐",
@@ -150,7 +149,7 @@
     }
   },
   "ChineseSubFinder": {
-    "v3": true,
+    "v3": false,
     "name": "ChineseSubFinder",
     "description": "整理入库时通知 ChineseSubFinder 下载字幕（修复 API 失败、增加连接测试与诊断）",
     "labels": "字幕,下载,ChineseSubFinder",
@@ -159,14 +158,13 @@
     "author": "narrator-z",
     "level": 1,
     "release": false,
-    "system_version": ">=3.0.0",
     "history": {
       "6.0.3": "V3 规范对齐：宿主能力导入迁移至 app.sdk 稳定出口（config/events/media/network）",
       "6.0.2": "迁移至 V3 插件格式（package.v3.json + plugins.v3/），声明最低系统版本 >=3.0.0；沿用既有代码经 V3 兼容层加载，无需改动。"
     }
   },
   "ProwlarrExtend": {
-    "v3": true,
+    "v3": false,
     "name": "ProwlarrExtend",
     "description": "扩展检索以支持Prowlarr站点资源",
     "labels": "索引器,Prowlarr",
@@ -175,14 +173,13 @@
     "author": "narrator-z",
     "level": 1,
     "release": false,
-    "system_version": ">=3.0.0",
     "history": {
       "6.0.1": "V3 规范对齐：宿主能力导入迁移至 app.sdk 稳定出口（config/media/network/utilities），SitesHelper 改经 app.sdk.network",
       "6.0.0": "迁移至 V3 插件格式（package.v3.json + plugins.v3/），声明最低系统版本 >=3.0.0；沿用既有代码经 V3 兼容层加载，无需改动。"
     }
   },
   "NeoDBSource": {
-    "v3": true,
+    "v3": false,
     "name": "NeoDB源",
     "description": "让探索、推荐和媒体识别支持 NeoDB 数据源（电影/剧集/动画）。",
     "labels": "数据源,NeoDB,探索,推荐,识别",
@@ -191,14 +188,13 @@
     "author": "narrator-z",
     "level": 1,
     "release": false,
-    "system_version": ">=3.0.0",
     "history": {
       "1.0.5": "V3 规范对齐：宿主能力导入迁移至 app.sdk 稳定出口（config/events/media/network），MetaBase 改经 app.sdk.media",
       "1.0.4": "迁移至 V3 插件格式（package.v3.json + plugins.v3/），声明最低系统版本 >=3.0.0；沿用既有代码经 V3 兼容层加载，无需改动。"
     }
   },
   "JackettIndexer": {
-    "v3": true,
+    "v3": false,
     "name": "Jackett索引器",
     "description": "集成Jackett索引器搜索，支持Torznab协议多站点搜索。仅索引私有和半公开站点。",
     "labels": "索引器,Jackett",
@@ -207,7 +203,6 @@
     "author": "narrator-z",
     "level": 1,
     "release": false,
-    "system_version": ">=3.0.0",
     "history": {
       "6.1.1": "V3 规范对齐：宿主能力导入迁移至 app.sdk 稳定出口（events/media/network/utilities/plugins），SystemConfigOper 改用 app.db.oper；清理函数内重复导入",
       "6.1.0": "版本抬升至 6.1.0，与已安装的 JackettExtend（6.0.2）在版本号上拉开距离，避免两个不同插件被混淆：JackettExtend 用于扩展 MoviePilot 检索以支持 Jackett 站点，本插件用于把 Jackett索引器接入 Torznab 搜索。功能无变化。",

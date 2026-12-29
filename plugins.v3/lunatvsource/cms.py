@@ -15,8 +15,29 @@ import tempfile
 import time
 import urllib.parse
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from .classification import normalize_cms_class_names
+from .naming import normalize_media_title
+
+# MoviePilot 核心 is_anime() 用正则把「剧名【年份】【地区/类型】【字幕】」这类苹果 CMS
+# 中文命名误判为动漫（命中 【数字】\s*【 模式）。这里把片名里的 【...】/[...] 方括号
+# 标记统一改写成 (...)，既保留年份/类型信息，又避开 is_anime 的括号误判，让电视剧正确归入 TV 库。
+_BRACKET_TAG_RE = re.compile(r"[【\[]([^】\]]*)[】\]]")
+
+
+def _normalize_cms_title(raw_title: str) -> str:
+    """把 CMS 片名里的 【...】/[...] 标记改写为 (...)，避免被 MoviePilot 误判为动漫。"""
+    if not raw_title:
+        return raw_title
+    return _BRACKET_TAG_RE.sub(r"(\1)", raw_title)
+from .proxy import (
+    ProxyAuthenticationError,
+    ProxyResponseError,
+    classify_proxy_exception,
+    parse_proxy_url,
+    proxy_connection,
+    proxy_headers,
+)
 
 
 
@@ -95,6 +116,12 @@ _TV_EPISODE_ROW_TITLE_RE = re.compile(
 # broken payloads while still covering a 208-episode season at those sizes.
 _TV_EPISODE_ROW_MAX_PAGES = 32
 _DETAIL_IDS_BATCH_SIZE = 50
+_CMS_IMAGE_FIELDS = (
+    "vod_pic",
+    "vod_pic_thumb",
+    "vod_pic_slide",
+    "vod_pic_screenshot",
+)
 
 
 def _season_range(label: str) -> Tuple[int, int]:
@@ -112,17 +139,39 @@ def _text(value: Any) -> str:
     return str(value or "").strip()
 
 
-# MoviePilot 核心 is_anime() 用正则把「剧名【年份】【地区/类型】【字幕】」这类苹果 CMS
-# 中文命名误判为动漫（命中 【数字】\s*【 模式）。这里把片名里的 【...】/[...] 方括号
-# 标记统一改写成 (...)，既保留年份/类型信息，又避开 is_anime 的括号误判，让电视剧正确归入 TV 库。
-_BRACKET_TAG_RE = re.compile(r"[【\[]([^】\]]*)[】\]]")
+def _cms_image_url(source: "CmsSource", value: Any) -> str:
+    """Return one safe absolute image URL from a CMS image field."""
+
+    values = value if isinstance(value, (list, tuple)) else (value,)
+    base_url = source.detail or source.api
+    base_scheme = urllib.parse.urlparse(base_url).scheme or "https"
+    for raw_value in values:
+        text = _text(raw_value)
+        if not text:
+            continue
+        candidates = re.split(r"\s*(?:\$\$\$|\|)\s*", text)
+        for candidate in candidates:
+            candidate = candidate.strip()
+            if not candidate:
+                continue
+            if candidate.startswith("//"):
+                candidate = f"{base_scheme}:{candidate}"
+            else:
+                candidate = urllib.parse.urljoin(base_url, candidate)
+            parsed = urllib.parse.urlparse(candidate)
+            if parsed.scheme in {"http", "https"} and parsed.hostname:
+                return candidate
+    return ""
 
 
-def _normalize_cms_title(raw_title: str) -> str:
-    """把 CMS 片名里的 【...】/[...] 标记改写为 (...)，避免被 MoviePilot 误判为动漫。"""
-    if not raw_title:
-        return raw_title
-    return _BRACKET_TAG_RE.sub(r"(\1)", raw_title)
+def _cms_poster_path(source: "CmsSource", item: Mapping[str, Any]) -> str:
+    """Read the standard Apple CMS poster fields in preference order."""
+
+    for field_name in _CMS_IMAGE_FIELDS:
+        poster = _cms_image_url(source, item.get(field_name))
+        if poster:
+            return poster
+    return ""
 
 
 def _chinese_number(value: str) -> int:
@@ -160,13 +209,18 @@ def _json_get(
     url: str,
     timeout: float,
     allowed_private_ranges: Iterable[str] = (),
+    deadline: Optional[float] = None,
 ) -> Any:
-    payload, _ = _fetch_public_url(
+    fetch_args = (
         url,
         timeout,
         _JSON_RESPONSE_BYTES + 1,
         tuple(allowed_private_ranges or ()),
     )
+    if deadline is None:
+        payload, _ = _fetch_public_url(*fetch_args)
+    else:
+        payload, _ = _fetch_public_url(*fetch_args, deadline=deadline)
     if len(payload) > _JSON_RESPONSE_BYTES:
         raise ValueError("CMS JSON response too large")
     return json.loads(payload.decode("utf-8", errors="replace"))
@@ -206,6 +260,7 @@ def _master_playlist_height(playlist: str) -> int:
 def _resolve_public_probe_target(
     url: str,
     allowed_private_ranges: Iterable[str] = (),
+    allow_unresolved: bool = False,
 ) -> Tuple[urllib.parse.ParseResult, str, int]:
     parsed = urllib.parse.urlparse(str(url or "").strip())
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
@@ -228,6 +283,8 @@ def _resolve_public_probe_target(
                 type=socket.SOCK_STREAM,
             )
         except OSError as exc:
+            if allow_unresolved:
+                return parsed, hostname, port
             raise ValueError("probe host cannot be resolved") from exc
         addresses = []
         for address_info in address_infos:
@@ -252,6 +309,8 @@ def _resolve_public_probe_target(
         and address not in allowed_addresses
     )
     if not allowed_addresses:
+        if allow_unresolved and not addresses:
+            return parsed, hostname, port
         raise ValueError("probe URL resolves to a non-public address")
     return parsed, str(allowed_addresses[0]), port
 
@@ -292,16 +351,36 @@ def _probe_host_header(parsed: urllib.parse.ParseResult, port: int) -> str:
     return hostname if port == default_port else f"{hostname}:{port}"
 
 
+def _request_target(parsed: urllib.parse.ParseResult, port: int, absolute: bool = False) -> str:
+    """Build an encoded origin-form or proxy absolute-form request target."""
+    path = urllib.parse.quote(
+        parsed.path or "/",
+        safe="/%:@!$&'()*+,;=-._~",
+    )
+    params = urllib.parse.quote(
+        getattr(parsed, "params", ""),
+        safe="%:@!$&'()*+,;=-._~",
+    )
+    query = urllib.parse.quote(parsed.query, safe="%=&/:?+;,@!$'()*-._~")
+    if absolute:
+        return urllib.parse.urlunparse(
+            (parsed.scheme, _probe_host_header(parsed, port), path, params, query, "")
+        )
+    return urllib.parse.urlunparse(("", "", path, params, query, ""))
+
+
 def _request_public_url(
     url: str,
     timeout: float,
     allowed_private_ranges: Iterable[str] = (),
     headers: Optional[Mapping[str, str]] = None,
     deadline: Optional[float] = None,
+    proxy_url: object = None,
 ) -> Tuple[http.client.HTTPConnection, http.client.HTTPResponse, str]:
     """Open an approved URL while pinning DNS and validating redirects."""
 
     current_url = str(url or "").strip()
+    proxy = parse_proxy_url(proxy_url)
     request_timeout = min(max(float(timeout or 8.0), 1.0), 15.0)
     for _ in range(_PROBE_MAX_REDIRECTS + 1):
         connection_timeout = request_timeout
@@ -310,12 +389,18 @@ def _request_public_url(
             if remaining <= 0:
                 raise TimeoutError("public URL request deadline exceeded")
             connection_timeout = min(connection_timeout, remaining)
+        resolve_kwargs = {}
+        if proxy is not None and str(proxy.scheme or "").lower() in {"socks5", "socks5h"}:
+            resolve_kwargs["allow_unresolved"] = True
         parsed, address, port = _resolve_public_probe_target(
             current_url,
             allowed_private_ranges,
+            **resolve_kwargs,
         )
         connection: http.client.HTTPConnection
-        if parsed.scheme == "https":
+        if proxy is not None:
+            connection, request_mode = proxy_connection(proxy, parsed, connection_timeout)
+        elif parsed.scheme == "https":
             connection = _PinnedHTTPSConnection(
                 parsed.hostname or "",
                 address,
@@ -328,28 +413,17 @@ def _request_public_url(
                 port,
                 timeout=connection_timeout,
             )
-        path = urllib.parse.urlunparse(
-            (
-                "",
-                "",
-                urllib.parse.quote(
-                    parsed.path or "/",
-                    safe="/%:@!$&'()*+,;=-._~",
-                ),
-                urllib.parse.quote(parsed.params, safe="%:@!$&'()*+,;=-._~"),
-                urllib.parse.quote(
-                    parsed.query,
-                    safe="%=&/:?+;,@!$'()*-._~",
-                ),
-                "",
-            )
-        )
+        path = _request_target(parsed, port)
         request_headers = {
             "Host": _probe_host_header(parsed, port),
             "User-Agent": "LunaTVSource/0.1 MoviePilot",
             "Accept": "application/vnd.apple.mpegurl, application/x-mpegURL, */*",
             "Connection": "close",
         }
+        if proxy is not None:
+            if request_mode == "absolute-form":
+                request_headers.update(proxy_headers(proxy))
+                path = _request_target(parsed, port, absolute=True)
         if headers:
             request_headers.update({str(key): str(value) for key, value in headers.items()})
             request_headers["Host"] = _probe_host_header(parsed, port)
@@ -361,8 +435,10 @@ def _request_public_url(
                 headers=request_headers,
             )
             response = connection.getresponse()
-        except Exception:
+        except Exception as exc:
             connection.close()
+            if proxy is not None:
+                raise classify_proxy_exception(exc) from exc
             raise
         if response.status in _PROBE_REDIRECT_CODES:
             location = response.getheader("Location")
@@ -373,6 +449,10 @@ def _request_public_url(
             continue
         if response.status < 200 or response.status >= 400:
             connection.close()
+            if proxy is not None:
+                if response.status == 407:
+                    raise ProxyAuthenticationError(response.status)
+                raise ProxyResponseError(response.status)
             raise OSError(f"probe request returned HTTP {response.status}")
         return connection, response, current_url
     raise OSError("too many probe redirects")
@@ -384,6 +464,7 @@ def _fetch_public_url(
     limit: int,
     allowed_private_ranges: Iterable[str] = (),
     deadline: Optional[float] = None,
+    proxy_url: object = None,
 ) -> Tuple[bytes, str]:
     """Fetch a bounded public URL while pinning DNS and validating redirects."""
 
@@ -392,9 +473,25 @@ def _fetch_public_url(
         timeout,
         allowed_private_ranges,
         deadline=deadline,
+        proxy_url=proxy_url,
     )
     try:
-        return response.read(max(1, int(limit)) + 1)[:limit], final_url
+        remaining = max(1, int(limit)) + 1
+        chunks: List[bytes] = []
+        while remaining > 0:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("public URL response deadline exceeded")
+            chunk_limit = min(65536, remaining)
+            chunk = response.read(chunk_limit)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("public URL response deadline exceeded")
+            if len(chunk) < chunk_limit:
+                break
+        return b"".join(chunks)[:limit], final_url
     finally:
         connection.close()
 
@@ -827,6 +924,7 @@ class CmsResult:
     season_ambiguous: bool = False
     cms_type_name: str = ""
     cms_class_names: Tuple[str, ...] = field(default_factory=tuple)
+    poster_path: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -841,8 +939,9 @@ class CmsResult:
             "detail": self.detail,
             "season_range": list(self.season_range),
             "season_ambiguous": self.season_ambiguous,
-        "cms_type_name": self.cms_type_name,
-        "cms_class_names": list(self.cms_class_names),
+            "cms_type_name": self.cms_type_name,
+            "cms_class_names": list(self.cms_class_names),
+            "poster_path": self.poster_path,
         }
 
 
@@ -875,9 +974,16 @@ def _media_type(item: Mapping[str, Any]) -> str:
     if any(token in value for token in ("动漫", "动画", "纪录")):
         title = _text(item.get("vod_name"))
         play_url = _text(item.get("vod_play_url"))
+        play_labels = (
+            entry.split("$", 1)[0]
+            for group in play_url.split("$$$")
+            for entry in group.split("#")
+            if "$" in entry
+        )
         if (
             _SEASON_RE.search(title)
             or re.search(rf"第\s*{_NUMBER_PATTERN}\s*[集话]", title)
+            or any(_EPISODE_RE.search(label) for label in play_labels)
             or "#" in play_url
         ):
             return "tv"
@@ -958,6 +1064,7 @@ def _result_from_item(source: CmsSource, item: Mapping[str, Any]) -> CmsResult:
         detail=_source_detail_url(source, item),
         season_range=season_range,
         season_ambiguous=season_ambiguous,
+        poster_path=_cms_poster_path(source, item),
     )
 
 
@@ -1099,6 +1206,123 @@ def apply_season_counts(result: CmsResult, season_counts: Mapping[int, int]) -> 
     return replace(result, episodes=tuple(mapped), season_ambiguous=False)
 
 
+def _season_inference_title_key(title: str) -> str:
+    """Return a stable title key for comparing season rows from one source."""
+
+    normalized = normalize_media_title(title)
+    return re.sub(r"[\s._\-·•・∙:：;；|/\\]+", "", normalized).casefold()
+
+
+def _result_year_number(value: Any) -> Optional[int]:
+    match = re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", _text(value))
+    if not match:
+        return None
+    return int(match.group(0))
+
+
+def _explicit_result_season(result: CmsResult) -> Optional[int]:
+    """Return a single season backed by an explicit title/episode marker."""
+
+    if result.media_type != "tv" or result.season_ambiguous:
+        return None
+
+    title_match = _SEASON_RE.search(_text(result.title))
+    if title_match:
+        value = title_match.group("season") or title_match.group("s_season")
+        season = _chinese_number(value)
+        if season >= 0:
+            return season
+
+    labelled_seasons = {
+        int(episode.season)
+        for episode in result.episodes
+        if _has_explicit_season(episode.label)
+    }
+    if len(labelled_seasons) == 1:
+        return next(iter(labelled_seasons))
+    if len(labelled_seasons) > 1:
+        return None
+
+    # A merged episode-row result may have lost the original SxxEyy title,
+    # but its non-default season value still carries explicit evidence.
+    known_seasons = {
+        int(episode.season)
+        for episode in result.episodes
+        if episode.season_known
+    }
+    if len(known_seasons) == 1:
+        season = next(iter(known_seasons))
+        if season != 1:
+            return season
+    return None
+
+
+def infer_tv_seasons(results: Sequence[CmsResult]) -> List[CmsResult]:
+    """Fill missing season markers when release years prove a stable sequence.
+
+    Some CMS rows publish a season year but omit the season marker.  Infer only
+    when at least two explicit year/season pairs share the same ordinal offset
+    across every year present in that title group.  This covers rows such as
+    2019/S01, 2021/S03, 2022/S04 without turning an arbitrary year into a
+    guessed season.
+    """
+
+    materialized = list(results)
+    grouped: Dict[Tuple[str, str], List[Tuple[int, int]]] = {}
+    for index, result in enumerate(materialized):
+        if result.media_type != "tv":
+            continue
+        title_key = _season_inference_title_key(result.title)
+        year = _result_year_number(result.year)
+        if not title_key or year is None:
+            continue
+        grouped.setdefault((str(result.source_key), title_key), []).append(
+            (index, year)
+        )
+
+    for rows in grouped.values():
+        years = sorted({year for _, year in rows})
+        if len(years) < 2:
+            continue
+        year_rank = {year: rank for rank, year in enumerate(years, start=1)}
+        explicit_by_year: Dict[int, set[int]] = {}
+        for index, year in rows:
+            season = _explicit_result_season(materialized[index])
+            if season is not None and season > 0:
+                explicit_by_year.setdefault(year, set()).add(season)
+        if len(explicit_by_year) < 2 or any(
+            len(seasons) != 1 for seasons in explicit_by_year.values()
+        ):
+            continue
+
+        offsets = {
+            next(iter(seasons)) - year_rank[year]
+            for year, seasons in explicit_by_year.items()
+        }
+        if len(offsets) != 1:
+            continue
+        offset = next(iter(offsets))
+
+        for index, year in rows:
+            result = materialized[index]
+            if _explicit_result_season(result) is not None:
+                continue
+            season = year_rank[year] + offset
+            if season <= 0 or result.season_ambiguous:
+                continue
+            episodes = tuple(
+                replace(episode, season=season, season_known=True)
+                for episode in result.episodes
+            )
+            materialized[index] = replace(
+                result,
+                episodes=episodes,
+                season_range=(season, season),
+                season_ambiguous=False,
+            )
+    return materialized
+
+
 def _merge_detail_item(item: Mapping[str, Any], detail: Mapping[str, Any]) -> Dict[str, Any]:
     """Merge a detail response without discarding list metadata.
 
@@ -1112,6 +1336,19 @@ def _merge_detail_item(item: Mapping[str, Any], detail: Mapping[str, Any]) -> Di
     for key, value in detail.items():
         if value not in (None, "", [], {}):
             merged[key] = value
+    return merged
+
+
+def _merge_detail_images(
+    item: Mapping[str, Any], detail: Mapping[str, Any]
+) -> Dict[str, Any]:
+    """Add only CMS image metadata without changing a lightweight search row."""
+
+    merged = dict(item)
+    for field_name in _CMS_IMAGE_FIELDS:
+        value = detail.get(field_name)
+        if value not in (None, "", [], {}):
+            merged[field_name] = value
     return merged
 
 
@@ -1184,16 +1421,48 @@ class AppleCmsClient:
     def _deadline_expired(deadline: Optional[float]) -> bool:
         return deadline is not None and time.monotonic() >= deadline
 
-    def _request(self, source: CmsSource, **params: Any) -> Mapping[str, Any]:
+    def _request(
+        self,
+        source: CmsSource,
+        deadline: Optional[float] = None,
+        **params: Any,
+    ) -> Mapping[str, Any]:
         query = urllib.parse.urlencode(
             {key: value for key, value in params.items() if value not in (None, "")}
         )
         separator = "&" if "?" in source.api else "?"
         url = f"{source.api}{separator}{query}" if query else source.api
-        payload = _json_get(url, self.timeout, self.allowed_private_ranges)
+        effective_deadline = deadline
+        if effective_deadline is None:
+            effective_deadline = getattr(self, "_active_deadline", None)
+        if effective_deadline is None:
+            payload = _json_get(url, self.timeout, self.allowed_private_ranges)
+        else:
+            payload = _json_get(
+                url,
+                self.timeout,
+                self.allowed_private_ranges,
+                deadline=effective_deadline,
+            )
         if not isinstance(payload, Mapping):
             raise ValueError("CMS 响应不是 JSON 对象")
         return payload
+
+    def _request_for_deadline(
+        self,
+        source: CmsSource,
+        deadline: Optional[float],
+        **params: Any,
+    ) -> Mapping[str, Any]:
+        previous = getattr(self, "_active_deadline", None)
+        self._active_deadline = deadline
+        try:
+            return self._request(source, **params)
+        finally:
+            if previous is None:
+                self.__dict__.pop("_active_deadline", None)
+            else:
+                self._active_deadline = previous
 
     def verify_search(self, source: CmsSource, query: str = "1") -> None:
         """Verify that a source implements the Apple CMS search response shape.
@@ -1237,10 +1506,15 @@ class AppleCmsClient:
             items = items.get("list") or []
         return [item for item in items if isinstance(item, Mapping)]
 
-    def _enrich_item(self, source: CmsSource, item: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Fetch the playable detail payload when the list response is sparse."""
+    def _enrich_item(
+        self,
+        source: CmsSource,
+        item: Mapping[str, Any],
+        poster_only: bool = False,
+    ) -> Mapping[str, Any]:
+        """Fetch detail metadata when an Apple CMS list response is sparse."""
 
-        if _text(item.get("vod_play_url")):
+        if _text(item.get("vod_play_url")) and not poster_only:
             return item
         vod_id = _text(item.get("vod_id"))
         if not vod_id:
@@ -1249,6 +1523,8 @@ class AppleCmsClient:
             payload = self._request(source, ac="detail", ids=vod_id)
             detail_items = self._items(payload)
             if detail_items:
+                if poster_only:
+                    return _merge_detail_images(item, detail_items[0])
                 return _merge_detail_item(item, detail_items[0])
         except Exception:
             # A broken detail endpoint should not hide a valid list result.
@@ -1260,6 +1536,7 @@ class AppleCmsClient:
         source: CmsSource,
         items: Iterable[Mapping[str, Any]],
         enrich: bool,
+        include_posters: bool = False,
         deadline: Optional[float] = None,
     ) -> List[Mapping[str, Any]]:
         """Fill sparse Apple CMS rows with a bulk detail request when possible.
@@ -1271,13 +1548,17 @@ class AppleCmsClient:
         """
 
         materialized = list(items)
-        if not enrich:
+        if not enrich and not include_posters:
             return materialized
         sparse_ids = list(
             dict.fromkeys(
                 _text(item.get("vod_id"))
                 for item in materialized
-                if not _text(item.get("vod_play_url")) and _text(item.get("vod_id"))
+                if _text(item.get("vod_id"))
+                and (
+                    (enrich and not _text(item.get("vod_play_url")))
+                    or (include_posters and not _cms_poster_path(source, item))
+                )
             )
         )
         details: Dict[str, Mapping[str, Any]] = {}
@@ -1301,28 +1582,38 @@ class AppleCmsClient:
         individual_fallbacks: Dict[str, Mapping[str, Any]] = {}
         for item in materialized:
             vod_id = _text(item.get("vod_id"))
-            if _text(item.get("vod_play_url")):
-                enriched.append(item)
-            elif vod_id in details:
-                merged = _merge_detail_item(item, details[vod_id])
-                if _text(merged.get("vod_play_url")):
-                    enriched.append(merged)
-                    continue
-                if self._deadline_expired(deadline):
-                    enriched.append(merged)
-                    continue
-                if vod_id not in individual_fallbacks:
-                    individual_fallbacks[vod_id] = self._enrich_item(source, merged)
-                enriched.append(individual_fallbacks[vod_id])
-            elif not vod_id:
-                enriched.append(item)
-            else:
-                if self._deadline_expired(deadline):
+            detail = details.get(vod_id)
+            if enrich:
+                if detail is not None:
+                    merged = _merge_detail_item(item, detail)
+                    if _text(merged.get("vod_play_url")):
+                        enriched.append(merged)
+                        continue
+                    if self._deadline_expired(deadline):
+                        enriched.append(merged)
+                        continue
+                    if vod_id not in individual_fallbacks:
+                        individual_fallbacks[vod_id] = self._enrich_item(source, merged)
+                    enriched.append(individual_fallbacks[vod_id])
+                elif not vod_id or self._deadline_expired(deadline):
                     enriched.append(item)
-                    continue
-                if vod_id not in individual_fallbacks:
-                    individual_fallbacks[vod_id] = self._enrich_item(source, item)
-                enriched.append(individual_fallbacks[vod_id])
+                else:
+                    if vod_id not in individual_fallbacks:
+                        individual_fallbacks[vod_id] = self._enrich_item(source, item)
+                    enriched.append(individual_fallbacks[vod_id])
+            elif include_posters:
+                if detail is not None:
+                    enriched.append(_merge_detail_images(item, detail))
+                elif not vod_id or self._deadline_expired(deadline):
+                    enriched.append(item)
+                else:
+                    if vod_id not in individual_fallbacks:
+                        individual_fallbacks[vod_id] = self._enrich_item(
+                            source, item, poster_only=True
+                        )
+                    enriched.append(individual_fallbacks[vod_id])
+            else:
+                enriched.append(item)
         return enriched
 
     @staticmethod
@@ -1343,11 +1634,18 @@ class AppleCmsClient:
         source: CmsSource,
         items: Iterable[Mapping[str, Any]],
         enrich: bool,
+        include_posters: bool = False,
         deadline: Optional[float] = None,
     ) -> List[CmsResult]:
         return [
             _result_from_item(source, item)
-            for item in self._enrich_items(source, items, enrich, deadline=deadline)
+            for item in self._enrich_items(
+                source,
+                items,
+                enrich,
+                include_posters=include_posters,
+                deadline=deadline,
+            )
         ]
 
     def _search_source(
@@ -1356,6 +1654,7 @@ class AppleCmsClient:
         query: str,
         limit: int,
         enrich: bool = True,
+        include_posters: bool = False,
         require_playable: bool = False,
         expand_tv_episode_rows: bool = False,
         media_type_filter: str = "",
@@ -1370,13 +1669,13 @@ class AppleCmsClient:
         try:
             if self._deadline_expired(deadline):
                 return []
-            payload = self._request(source, **list_params)
+            payload = self._request_for_deadline(source, deadline, **list_params)
             items = self._items(payload)
             if not items:
                 if self._deadline_expired(deadline):
                     return []
                 list_params["pages"] = 1
-                payload = self._request(source, **list_params)
+                payload = self._request_for_deadline(source, deadline, **list_params)
                 items = self._items(payload)
         except Exception:
             # A single third-party source must not block the rest.
@@ -1394,7 +1693,12 @@ class AppleCmsClient:
             candidate_items = items if media_type_filter else items[:limit]
             return [
                 result
-                for result in self._results_from_items(source, candidate_items, enrich)
+                for result in self._results_from_items(
+                    source,
+                    candidate_items,
+                    enrich,
+                    include_posters=include_posters,
+                )
                 if (not media_type_filter or result.media_type == media_type_filter)
                 and (not require_playable or result.episodes)
             ][:limit]
@@ -1409,6 +1713,38 @@ class AppleCmsClient:
         ambiguous_year_groups: set[Tuple[str, int]] = set()
         seen_explicit_years: Dict[Tuple[str, int], set[str]] = {}
         upgraded_unknown_groups: Dict[Tuple[str, int], str] = {}
+        season_family_keys: set[str] = set()
+        season_family_counted: set[str] = set()
+
+        def season_family_key(result: CmsResult) -> str:
+            if result.media_type != "tv":
+                return ""
+            return _season_inference_title_key(result.title)
+
+        def discover_season_family_keys(
+            page_results: Iterable[CmsResult],
+        ) -> set[str]:
+            grouped: Dict[str, List[CmsResult]] = {}
+            for result in page_results:
+                key = season_family_key(result)
+                if key:
+                    grouped.setdefault(key, []).append(result)
+            discovered: set[str] = set()
+            for key, members in grouped.items():
+                if len(members) < 2:
+                    continue
+                explicit_seasons: set[int] = set()
+                years: set[int] = set()
+                for member in members:
+                    season = _explicit_result_season(member)
+                    if season is not None:
+                        explicit_seasons.add(season)
+                    year = _result_year_number(member.year)
+                    if year is not None:
+                        years.add(year)
+                if len(explicit_seasons) >= 2 or len(years) >= 2:
+                    discovered.add(key)
+            return discovered
 
         def remember_year_groups(
             page_results: Iterable[CmsResult],
@@ -1536,6 +1872,7 @@ class AppleCmsClient:
             """Select cards and attach same-season bundles independently of row order."""
 
             nonlocal selected_count
+            page_results = list(page_results)
             conflict = False
             media_type_results = [
                 result
@@ -1547,6 +1884,10 @@ class AppleCmsClient:
                 for result in media_type_results
                 if not require_playable or result.episodes
             ]
+            if not selected_group_only:
+                season_family_keys.update(
+                    discover_season_family_keys(playable_results)
+                )
             _, unknown_year_groups = remember_year_groups(media_type_results)
             if (
                 selected_group_only
@@ -1564,6 +1905,12 @@ class AppleCmsClient:
                 identity = _episode_row_identity(result)
                 title_identity = _episode_row_title_identity(result)
                 group_identity = identity or title_identity
+                family_key = season_family_key(result)
+                family_selected = bool(
+                    not selected_group_only
+                    and family_key
+                    and family_key in season_family_keys
+                )
                 matching_key = (
                     matching_group_key(group_identity) if group_identity else None
                 )
@@ -1597,25 +1944,52 @@ class AppleCmsClient:
                 ):
                     group_key = title_identity[:3]
                 if group_key is None:
+                    if family_selected:
+                        if family_key not in season_family_counted:
+                            if selected_count >= limit:
+                                continue
+                            selected_count += 1
+                            season_family_counted.add(family_key)
+                        selected_entries.append(("result", result))
+                        continue
                     if selected_count < limit:
                         selected_entries.append(("result", result))
                         selected_count += 1
                     continue
                 if group_key not in selected_groups:
-                    if selected_count >= limit:
+                    if family_selected:
+                        if family_key not in season_family_counted:
+                            if selected_count >= limit:
+                                continue
+                            selected_count += 1
+                            season_family_counted.add(family_key)
+                    elif selected_count >= limit:
                         continue
+                    else:
+                        selected_count += 1
                     selected_groups[group_key] = []
                     selected_entries.append(("group", group_key))
-                    selected_count += 1
                 if identity:
                     selected_groups[group_key].append(result)
                 else:
                     selected_bundles.setdefault(group_key, []).append(result)
             return conflict
 
-        collect_results(self._results_from_items(source, items, enrich, deadline=deadline))
+        collect_results(
+            self._results_from_items(
+                source,
+                items,
+                enrich,
+                include_posters=include_posters,
+                deadline=deadline,
+            )
+        )
 
-        if not selected_groups and not (require_playable and not selected_entries):
+        if (
+            not selected_groups
+            and not season_family_keys
+            and not (require_playable and not selected_entries)
+        ):
             return [entry for kind, entry in selected_entries if kind == "result"]
 
         def page_vod_ids(page_items: Iterable[Mapping[str, Any]]) -> Tuple[str, ...]:
@@ -1719,11 +2093,39 @@ class AppleCmsClient:
                         source,
                         matched_items,
                         enrich,
+                        include_posters=include_posters,
                         deadline=deadline,
                     ),
                     selected_group_only=True,
                 ):
                     break
+                continue
+
+            if season_family_keys:
+                # A CMS may place later season rows on following pages. Once
+                # a family is identified, page only that family so the source
+                # limit does not reintroduce a truncation before inference.
+                matched_items = []
+                for item in page_items:
+                    result = _result_from_item(source, item)
+                    if (
+                        result.media_type != "tv"
+                        and _media_type_hint(item) == "tv"
+                    ):
+                        result = replace(result, media_type="tv")
+                    if season_family_key(result) in season_family_keys:
+                        matched_items.append(item)
+                if not matched_items:
+                    break
+                collect_results(
+                    self._results_from_items(
+                        source,
+                        matched_items,
+                        enrich,
+                        include_posters=include_posters,
+                        deadline=deadline,
+                    )
+                )
                 continue
 
             # With require_playable enabled, an all-unplayable first page must
@@ -1734,6 +2136,7 @@ class AppleCmsClient:
                     source,
                     page_items,
                     enrich,
+                    include_posters=include_posters,
                     deadline=deadline,
                 )
             )
@@ -1783,13 +2186,22 @@ class AppleCmsClient:
         limit: int = 20,
         stop_after_first_source: bool = False,
         enrich: bool = True,
+        include_posters: bool = False,
         require_playable: bool = False,
         source_limit: Optional[int] = None,
         max_workers: int = 1,
         progress_callback: Optional[Callable[..., None]] = None,
         expand_tv_episode_rows: bool = False,
         media_type_filter: str = "",
+        parallel_wait_timeout: Optional[float] = None,
     ) -> List[CmsResult]:
+        def finalize(items: Iterable[CmsResult]) -> List[CmsResult]:
+            # Keep the season evidence together until inference is complete.
+            # Sibling CMS rows are often ordered as unlabelled years first,
+            # followed by the rows that carry explicit season markers.
+            inferred = infer_tv_seasons(list(items))
+            return inferred[:limit]
+
         media_type_filter = _canonical_media_type_filter(media_type_filter)
         ordered_sources = list(self.sources)
         total_sources = len(ordered_sources)
@@ -1837,7 +2249,19 @@ class AppleCmsClient:
             return []
         per_source_limit = max(1, min(int(source_limit or limit), int(limit)))
         max_workers = max(1, int(max_workers))
-        if stop_after_first_source or max_workers == 1 or len(ordered_sources) <= 1:
+        budget_override = None
+        if parallel_wait_timeout is not None:
+            try:
+                budget_override = max(0.0, float(parallel_wait_timeout))
+            except (TypeError, ValueError):
+                budget_override = 0.0
+        use_parallel = (
+            not stop_after_first_source
+            and max_workers > 1
+            and len(ordered_sources) > 0
+            and (len(ordered_sources) > 1 or budget_override is not None)
+        )
+        if not use_parallel:
             for index, source in enumerate(ordered_sources):
                 source_result_count = len(results)
                 try:
@@ -1846,6 +2270,7 @@ class AppleCmsClient:
                         query=query,
                         limit=per_source_limit,
                         enrich=enrich,
+                        include_posters=include_posters,
                         require_playable=require_playable,
                         expand_tv_episode_rows=expand_tv_episode_rows,
                         media_type_filter=media_type_filter,
@@ -1861,7 +2286,7 @@ class AppleCmsClient:
                     settle_unfinished_sources()
                     break
             settle_unfinished_sources()
-            return results[:limit]
+            return finalize(results)
 
         futures: Dict[Any, int] = {}
         pending_futures = set()
@@ -1875,6 +2300,7 @@ class AppleCmsClient:
                     query=query,
                     limit=per_source_limit,
                     enrich=enrich,
+                    include_posters=include_posters,
                     require_playable=require_playable,
                     expand_tv_episode_rows=expand_tv_episode_rows,
                     media_type_filter=media_type_filter,
@@ -1882,7 +2308,11 @@ class AppleCmsClient:
                 futures[future] = idx
                 pending_futures.add(future)
 
-            deadline = time.monotonic() + self._parallel_wait_seconds()
+            deadline = time.monotonic() + (
+                budget_override
+                if budget_override is not None
+                else self._parallel_wait_seconds()
+            )
             while pending_futures:
                 done_futures, pending_futures = wait(
                     pending_futures,
@@ -1909,8 +2339,8 @@ class AppleCmsClient:
             for idx in sorted(source_results):
                 merge_source_results(source_results[idx])
                 if len(results) >= limit:
-                    return results[:limit]
-            return results[:limit]
+                    return finalize(results)
+            return finalize(results)
         finally:
             settle_unfinished_sources()
             # ``wait=False`` is intentional: slow third-party source calls do
